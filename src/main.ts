@@ -33,10 +33,10 @@ function store<V>(key: string, fallback: V) {
 
 async function boot() {
   const screens = new Screens(uiRoot, {
-    onResume: () => { paused = false; audio.unlock(); },
-    onStartRace: () => { paused = false; audio.unlock(); startRace(); },
-    onCancelRace: () => { showFinishIn = -1; race.cancel(); paused = false; },
-    onReset: () => { paused = false; respawn(false); },
+    onResume: () => { play(); },
+    onStartRace: () => { play(); startRace(); },
+    onCancelRace: () => { showFinishIn = -1; race.cancel(); play(); },
+    onReset: () => { play(); respawn(false); },
     onPreset: id => { applyPreset(id); panel.refresh(); },
   });
   screens.loading(0, 'Starting');
@@ -72,6 +72,12 @@ async function boot() {
 
   car.teleport(SPAWN.x, SPAWN.y, SPAWN.z, SPAWN.yaw); traffic.reset(car); remember();
 
+  /** Every way out of a menu ends here, whether by mouse, key or pad. Embedded pages also need the focus for keys. */
+  function play() { started = true; paused = false; audio.unlock(); window.focus(); }
+  addEventListener('pointerdown', () => window.focus(), true);
+  const focusHint = document.createElement('div'); focusHint.textContent = 'Click the game to use the keyboard'; focusHint.hidden = true;
+  focusHint.style.cssText = 'position:fixed;left:50%;top:22%;transform:translateX(-50%);z-index:14;padding:10px 18px;background:#1d2126e6;color:#fff;font:600 17px system-ui;border-radius:6px;pointer-events:none';
+  uiRoot.appendChild(focusHint);
   function remember() { const s = car.state; Object.assign(prevPos, s.pos); Object.assign(prevQuat, s.quat); prevYaw = s.yaw; }
   function startRace() { showFinishIn = -1; race.start(car); stunts.reset(); traffic.reset(car); chase.snap(); remember(); }
   /** Back onto the road near the last good spot, pointing along it, already rolling. */
@@ -149,7 +155,6 @@ async function boot() {
     if (ui.mute) audio.setMuted(muted = !muted);
     if (!menu && ui.confirm && race.canStart(car)) startRace();
     const frozen = paused || (menu && started && race.state.phase !== 'finished');
-    if (menu && !screens.open) { started = true; audio.unlock(); }
 
     events.length = 0;
     if (!frozen) {
@@ -186,6 +191,7 @@ async function boot() {
     worldView.update(chase.camera, shown.pos, dt);
     hud.update(frame); if (ui.toggleMap && !menu) hud.toggleMap();
     panel.update(frame); audio.update(frame);
+    const lost = started && !menu && device === 'keyboard' && !document.hasFocus(); if (focusHint.hidden === lost) focusHint.hidden = !lost;
     const fast = smoothstep(30, 92, s.speed);
     post.trackCar(shown.pos, chase.camera);
     post.render(scene, chase.camera, { blur: clamp(T.blur * (0.5 * fast + 0.5 * chase.boostMix * smoothstep(20, 60, s.speed)), 0, 1.5), boost: chase.boostMix, flash });
