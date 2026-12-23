@@ -76,6 +76,7 @@ async function boot() {
   function startRace() { showFinishIn = -1; race.start(car); stunts.reset(); traffic.reset(car); chase.snap(); remember(); }
   /** Back onto the road near the last good spot, pointing along it, already rolling. */
   function respawn(rolling = true) {
+    if (atEdge()) { turnAround(); return; }
     const s = car.state, from = s.surface === Surface.Water || wet > 0 ? safe : { x: s.pos.x, y: s.pos.y, z: s.pos.z, yaw: s.yaw };
     const r = world.nearestRoad(from.x, from.y + 0.5, from.z, 400, e => e.cls !== 'service') ?? world.nearestRoad(safe.x, safe.y, safe.z, 800);
     if (r) {
@@ -84,6 +85,22 @@ async function boot() {
       car.teleport(r.x + Math.cos(along) * off, r.y, r.z - Math.sin(along) * off, along, rolling ? 14 : 0);
     } else car.teleport(SPAWN.x, SPAWN.y, SPAWN.z, SPAWN.yaw);
     wet = 0; chase.snap(); remember(); emit({ type: 'respawn' }); events.push(...stepEvents); stepEvents.length = 0; flash = 0.5;
+  }
+  const EDGE = 26;     // metres before the invisible wall at which the city hands the car back
+  function atEdge() { const p = car.state.pos, b = world.bounds; return p.x < b.minX + EDGE || p.x > b.maxX - EDGE || p.z < b.minZ + EDGE || p.z > b.maxZ - EDGE; }
+  /** Roads stop where the map does: carry the car over to a road leading back into town, keeping some speed. */
+  function turnAround() {
+    const s = car.state, b = world.bounds, cx = (b.minX + b.maxX) / 2, cz = (b.minZ + b.maxZ) / 2, l = Math.hypot(cx - s.pos.x, cz - s.pos.z) || 1;
+    const inX = (cx - s.pos.x) / l, inZ = (cz - s.pos.z) / l, speed = clamp(s.speed * 0.6, 14, 45);
+    const x = clamp(s.pos.x, b.minX + 90, b.maxX - 90), z = clamp(s.pos.z, b.minZ + 90, b.maxZ - 90);
+    // a one-way carriageway only counts if it leads inwards
+    const inward = (e: { pts: Float32Array }) => { const p = e.pts, n = p.length; return (p[n - 3] - p[0]) * inX + (p[n - 1] - p[2]) * inZ; };
+    const r = world.nearestRoad(x, s.pos.y, z, 500, e => e.cls !== 'service' && Math.abs(inward(e)) > e.len * 0.4 && (!e.oneway || inward(e) > 0));
+    if (r) {
+      const e = world.graph.edges[r.edge], yaw = -Math.sin(r.yaw) * inX - Math.cos(r.yaw) * inZ > 0 ? r.yaw : r.yaw + Math.PI, off = e.oneway ? 0 : e.width * 0.24;
+      car.teleport(r.x + Math.cos(yaw) * off, r.y, r.z - Math.sin(yaw) * off, yaw, speed);
+    } else car.teleport(SPAWN.x, SPAWN.y, SPAWN.z, SPAWN.yaw);
+    wet = 0; chase.snap(); remember(); events.push({ type: 'respawn' }); flash = 0.6;
   }
   panel.onRespawn = () => respawn(false);
 
@@ -145,9 +162,10 @@ async function boot() {
     }
 
     // ── bookkeeping at frame rate ──
-    const s = car.state, b = world.bounds;
+    const s = car.state;
     if ((safeTimer -= dt) <= 0 && s.grounded && s.speed > 4 && (s.surface === Surface.Road || s.surface === Surface.Deck)) { safeTimer = 0.5; safe.x = s.pos.x; safe.y = s.pos.y; safe.z = s.pos.z; safe.yaw = s.yaw; }
-    if (wet > 0.55 || s.pos.x < b.minX + 2 || s.pos.x > b.maxX - 2 || s.pos.z < b.minZ + 2 || s.pos.z > b.maxZ - 2 || !Number.isFinite(s.pos.x + s.pos.y + s.pos.z)) respawn();
+    if (atEdge()) turnAround();
+    else if (wet > 0.55 || !Number.isFinite(s.pos.x + s.pos.y + s.pos.z)) respawn();
     if ((streetTimer -= dt) <= 0) { streetTimer = 0.15; const r = world.nearestRoad(s.pos.x, s.pos.y, s.pos.z, 16); const name = r ? world.graph.edges[r.edge].name : ''; if (name) street = name; else if (!r) street = ''; }
     for (const e of events) react(e);
     if (showFinishIn > 0 && (showFinishIn -= dt) <= 0) screens.showFinish(race.state);
@@ -162,12 +180,12 @@ async function boot() {
     if (!started) { cu = { ...NO_UI, lookX: 0.55 + 0.25 * Math.sin(performance.now() / 9000) }; }
     const camFrame = frozen ? frame : { ...frame, dt };
     chase.update(camFrame, cu, world);
+    flash = damp(flash, 0, 7, dt);
     if (!render) return;
     carView.update(frame); fx.update(frame, chase.camera); trafficView.update(traffic.cars, acc - STEP); stuntsView.update(frame, stunts);
     worldView.update(chase.camera, shown.pos, dt);
     hud.update(frame); if (ui.toggleMap && !menu) hud.toggleMap();
     panel.update(frame); audio.update(frame);
-    flash = damp(flash, 0, 7, dt);
     const fast = smoothstep(30, 92, s.speed);
     post.trackCar(shown.pos, chase.camera);
     post.render(scene, chase.camera, { blur: clamp(T.blur * (0.5 * fast + 0.5 * chase.boostMix * smoothstep(20, 60, s.speed)), 0, 1.5), boost: chase.boostMix, flash });

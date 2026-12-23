@@ -23,7 +23,10 @@ export interface GroundHit { y: number; nx: number; ny: number; nz: number; surf
 export enum WallKind { Building = 0, Barrier = 1, Boundary = 2, Ramp = 3 }
 
 /** Vertical wall panel standing on the 2D segment a→b, spanning y0..y1. Two-sided. */
-export interface Wall { ax: number; az: number; bx: number; bz: number; y0: number; y1: number; kind: WallKind }
+export interface Wall {
+  ax: number; az: number; bx: number; bz: number; y0: number; y1: number; kind: WallKind;
+  /** which ends stand free, not continued by another wall: 1 = a, 2 = b */ ends?: number;
+}
 
 export type RoadClass = 'motorway' | 'ramp' | 'primary' | 'secondary' | 'tertiary' | 'residential' | 'service';
 

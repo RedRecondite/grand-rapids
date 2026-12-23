@@ -9,7 +9,7 @@
  *           away faster than the spring can follow, the car is airborne and purely ballistic.
  *   walls   Three circles along the body. Glancing hits redirect the car along the wall and cost little.
  */
-import { CAR, Surface, type CarState, type DriveInput, type Emit, type GroundHit, type PlayerCar, type Wall, type WheelState, type WorldSim } from '../contracts';
+import { CAR, Surface, WallKind, type CarState, type DriveInput, type Emit, type GroundHit, type PlayerCar, type Wall, type WheelState, type WorldSim } from '../contracts';
 import { clamp, damp, lerp, smoothstep, wrapAngle } from '../core/math';
 import { T } from './tuning';
 
@@ -19,6 +19,7 @@ const BUMP = 0.17;           // suspension travel before the hard stop
 const STEP_UP = 0.9;         // tallest ledge the wheels climb
 const TURN_RADIUS = 5.6;     // tightest circle at crawling speed
 const CIRCLES = [1.32, 0, -1.32];
+const CORNER_R = 0.55;       // collision radius against wall corners
 const wheel = (): WheelState => ({ comp: 0, spin: 0, steer: 0, contact: true, slip: 0, x: 0, y: 0, z: 0, surface: Surface.Road });
 
 export function makeCarState(): CarState {
@@ -40,7 +41,7 @@ export class Vehicle implements PlayerCar {
   private pitch = 0; private roll = 0; private pitchV = 0; private rollV = 0;     // attitude of the body
   private leanP = 0; private leanR = 0; private leanPV = 0; private leanRV = 0;   // weight transfer on top of it
   private driftDir = 0; private beta = 0; private betaV = 0; private driftDist = 0; private driftIdle = 0;
-  private gripMul = 1; private prevBrake = 0; private wasBoost = false; private shiftDip = 0;
+  private gripMul = 1; private wasBoost = false; private shiftDip = 0;
   private deflect = 0; private deflectYaw = 0; private hitCool = 0; private scrapeCool = 0;
   private wallTouch = false; private emit: Emit = () => {};
   private cx = 0; private cz = 0;   // circle under test in the wall visitor
@@ -172,7 +173,6 @@ export class Vehicle implements PlayerCar {
     this.accelR = damp(this.accelR, s.grounded ? -(Math.hypot(v.x, v.z)) * wrapAngle(Math.atan2(-v.x, -v.z) - Math.atan2(vf0 * sin - vr0 * cos, vf0 * cos + vr0 * sin)) / dt * (s.speed > 3 ? 1 : 0) : 0, 14, dt);
     this.attitude(dt, wasGrounded);
     if (s.drifting && (!s.grounded || s.speed < 11)) this.endDrift();
-    this.prevBrake = Math.max(brake, input.handbrake ? 1 : 0);
     this.gearbox(nvf, ratio);
     this.derive(dt, input.handbrake);
   }
@@ -180,7 +180,7 @@ export class Vehicle implements PlayerCar {
   private updateDrift(dt: number, vf: number, vr: number, steer: number, throttle: number, brake: number, handbrake: boolean, boosting: boolean) {
     const s = this.state;
     if (!s.drifting) {
-      const tap = (brake > 0.25 && this.prevBrake < 0.8) || handbrake;   // stays armed while the trigger is still travelling
+      const tap = brake > 0.25 || handbrake;     // order does not matter: brake then steer, or steer then brake. Feather it to trail-brake
       if (tap && Math.abs(steer) > T.driftEntry && vf > (handbrake ? 24 : 17)) {
         s.drifting = true; s.driftTime = 0; this.driftDist = 0; this.driftIdle = 0;
         this.driftDir = -Math.sign(steer);
@@ -340,11 +340,19 @@ export class Vehicle implements PlayerCar {
     const s = this.state, v = s.vel;
     if (w.y1 < s.pos.y + 0.35 || w.y0 > s.pos.y + 1.2) return;
     const dx = w.bx - w.ax, dz = w.bz - w.az, L = dx * dx + dz * dz;
-    const t = L > 0 ? clamp(((this.cx - w.ax) * dx + (this.cz - w.az) * dz) / L, 0, 1) : 0;
-    let nx = this.cx - (w.ax + dx * t), nz = this.cz - (w.az + dz * t); const d = Math.hypot(nx, nz), R = CAR.halfWidth;
+    const raw = L > 0 ? ((this.cx - w.ax) * dx + (this.cz - w.az) * dz) / L : 0, t = clamp(raw, 0, 1);
+    let nx = this.cx - (w.ax + dx * t), nz = this.cz - (w.az + dz * t); const d = Math.hypot(nx, nz);
+    // Corners count only when hit fairly squarely. Otherwise every small notch in a rail or facade would stop a car
+    // that is just sliding along it; the flat of the next piece moves the car over instead.
+    const corner = raw < 0 || raw > 1, R = corner ? CORNER_R : CAR.halfWidth;
     if (d >= R) return;
     if (d > 1e-4) { nx /= d; nz /= d; } else { const l = Math.sqrt(L) || 1; nx = -dz / l; nz = dx / l; if (nx * v.x + nz * v.z > 0) { nx = -nx; nz = -nz; } }
-    const push = R - d; s.pos.x += nx * push; s.pos.z += nz * push; this.cx += nx * push; this.cz += nz * push;
+    if (corner && w.kind === WallKind.Barrier && (w.ends ?? 0) & (raw < 0 ? 1 : 2)) {
+      // the bare end of a guard rail: slip past on the nearer side instead of being speared by it
+      const sp = Math.hypot(v.x, v.z);
+      if (sp > 4) { const rx = -v.z / sp, rz = v.x / sp, side = nx * rx + nz * rz >= 0 ? 1 : -1; nx = rx * side; nz = rz * side; v.x *= 0.985; v.z *= 0.985; }
+    }
+    const deep = R - d, push = Math.min(deep, 0.05 + deep * 0.25); s.pos.x += nx * push; s.pos.z += nz * push; this.cx += nx * push; this.cz += nz * push;
     this.wallTouch = true;
     const vn = v.x * nx + v.z * nz; if (vn >= 0) return;
     const impact = -vn, sp = Math.hypot(v.x, v.z), head = impact / Math.max(sp, 0.1);

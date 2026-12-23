@@ -70,6 +70,18 @@ export class MapWorldSim implements WorldSim {
   private readonly segS: Float32Array;
   private readonly roadGrid: CsrGrid;
 
+  /** Flags guard-rail ends that no other rail continues, so that a car can slip past them. */
+  private markFreeEnds(walls: Wall[]) {
+    const count = new Map<string, number>(), key = (x: number, z: number) => `${Math.round(x * 4)},${Math.round(z * 4)}`;
+    const bump = (x: number, z: number) => { const k = key(x, z); count.set(k, (count.get(k) ?? 0) + 1); };
+    const shared = (x: number, z: number) => { let n = 0; for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) n += count.get(`${Math.round(x * 4) + i},${Math.round(z * 4) + j}`) ?? 0; return n; };
+    for (const w of walls) if (w.kind === WallKind.Barrier) { bump(w.ax, w.az); bump(w.bx, w.bz); }
+    for (const w of walls) if (w.kind === WallKind.Barrier) {
+      const own = Math.hypot(w.bx - w.ax, w.bz - w.az) < 0.6 ? 2 : 1;      // a tiny piece sees both of its own ends
+      w.ends = (shared(w.ax, w.az) <= own ? 1 : 0) | (shared(w.bx, w.bz) <= own ? 2 : 0);
+    }
+  }
+
   constructor(readonly map: MapFile) {
     const g = map.grid, maxX = g.x0 + (g.nx - 1) * g.cell, maxZ = g.z0 + (g.nz - 1) * g.cell;
     this.bounds = { minX: Math.max(g.x0, map.bounds.minX), maxX: Math.min(maxX, map.bounds.maxX), minZ: Math.max(g.z0, map.bounds.minZ), maxZ: Math.min(maxZ, map.bounds.maxZ) };
@@ -266,6 +278,7 @@ export class MapWorldSim implements WorldSim {
       walls.push({ ax: W[o], az: W[o + 1], bx: W[o + 2], bz: W[o + 3], y0: W[o + 4], y1: W[o + 5], kind: W[o + 6] });
     const { minX, maxX, minZ, maxZ } = this.bounds, l = minX + EDGE_INSET, r = maxX - EDGE_INSET, t = minZ + EDGE_INSET, b = maxZ - EDGE_INSET;
     const P = [l, t, l, b, r, b, r, t];
+    this.markFreeEnds(walls);
     for (let k = 0; k < 8; k += 2) walls.push({ ax: P[k], az: P[k + 1], bx: P[(k + 2) % 8], bz: P[(k + 3) % 8], y0: -1e4, y1: 1e4, kind: WallKind.Boundary });
   }
 }
