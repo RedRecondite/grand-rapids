@@ -76,7 +76,9 @@ export class Fx {
 
   /** Smoke, rubber and turf from each wheel, spread along the path the wheel took since last frame. */
   private tyres(c: CarState, dt: number) {
-    const clear = 0.35 + 0.65 * smoothstep(4, 18, c.speed);         // slow donuts would bury the car in its own smoke
+    // Slow donuts would bury the car in its own smoke. Fewer puffs, not fainter ones: thirty faint layers over the whole
+    // screen look the same as ten and stop an integrated graphics card.
+    const clear = 0.3 + 0.7 * smoothstep(4, 18, c.speed);
     for (let i = 0; i < 4; i++) {
       const w = c.wheels[i], p = this.prev[i], dx = w.x - p.x, dy = w.y - p.y, dz = w.z - p.z, jump = this.fresh || dx * dx + dy * dy + dz * dz > 81;
       const soft = w.surface === Surface.Grass || w.surface === Surface.Path, wet = w.surface === Surface.Water, rear = i > 1;
@@ -85,13 +87,13 @@ export class Fx {
 
       if (bite > 0.02 && !soft && !wet) {
         // a stationary burnout still smokes, just less
-        this.owed[i] += dt * bite * (rear ? 72 : 30) * (0.6 + 0.4 * smoothstep(2, 14, c.speed));
+        this.owed[i] += dt * bite * (rear ? 72 : 30) * (0.6 + 0.4 * smoothstep(2, 14, c.speed)) * clear;
         for (; this.owed[i] >= 1; this.owed[i]--) {
           const f = Math.random();
           S.x = p.x + dx * f + rand(-0.1, 0.1); S.y = w.y + 0.16; S.z = p.z + dz * f + rand(-0.1, 0.1); S.age = (1 - f) * dt; S.ground = w.y;
           S.vx = c.vel.x * 0.22 + rand(-1.3, 1.3); S.vy = rand(0.5, 1.9); S.vz = c.vel.z * 0.22 + rand(-1.3, 1.3);
           S.life = rand(0.8, 1.7); S.size0 = rand(0.22, 0.4); S.size1 = rand(1.7, 3.3) * (0.7 + 0.3 * bite); S.gravity = -0.25; S.drag = 2.4; S.spin = rand(0.2, 1.1);
-          rgb(SMOKE, rand(0.94, 1.06)); S.a = (rear ? 0.62 : 0.36) * (0.45 + 0.55 * bite) * clear; this.smoke.spawn();
+          rgb(SMOKE, rand(0.94, 1.06)); S.a = (rear ? 0.62 : 0.36) * (0.45 + 0.55 * bite); this.smoke.spawn();
         }
       } else this.owed[i] = 0;
 

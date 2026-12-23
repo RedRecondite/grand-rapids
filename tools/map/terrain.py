@@ -19,9 +19,36 @@ def sample(T, x, z):
     i, w = tri_weights(x, z); return (T.ravel()[i] * w).sum(1)
 
 
-def build(net, h, deck, dend, sheet, nsheet, dem):
+def water_level(water, dem, raster):
+    """Height of the water surface at grid vertices in or next to open water (nan elsewhere). The elevation model only knows the banks roughly:
+    inside the outline of the river it can still climb the river wall, and water must not."""
+    from scipy.ndimage import minimum_filter, gaussian_filter
+    gx, gz = np.meshgrid(X0 + np.arange(NX) * CELL, Z0 + np.arange(NZ) * CELL); D = dem.blurred(4.5)(gx.ravel(), gz.ravel()).reshape(NZ, NX); m = raster(water)
+    L = minimum_filter(np.where(m, D, 1e6), 7); ok = L < 1e5; f = lambda a: gaussian_filter(a, 1.5)
+    return np.where(ok, f(np.where(ok, L, 0)) / np.maximum(f(ok.astype(float)), 1e-6), np.nan), m
+
+
+def shore(T, level, water, depth=.3):
+    """The water outline without the parts where the finished ground stands above the water."""
+    L = T - np.where(np.isnan(level[0]), 1e6, level[0]) - depth; j, i = np.nonzero(np.isfinite(level[0][:-1, :-1])); cut = []; shapely.prepare(water)
+    P = lambda j, i: np.array([X0 + i * CELL, Z0 + j * CELL], float)
+    for (j, i) in zip(j, i):
+        q = L[j:j + 2, i:i + 2]
+        if q.max() <= 0 or q.min() < -1e5: continue
+        if not water.intersects(shapely.box(*P(j, i), *P(j + 1, i + 1))): continue
+        for tri in (((j, i), (j + 1, i), (j + 1, i + 1)), ((j, i), (j + 1, i + 1), (j, i + 1))):
+            h = [L[a] for a in tri]; p = [P(*a) for a in tri]; out = []
+            for k in range(3):
+                a, b = h[k], h[(k + 1) % 3]
+                if a > 0: out.append(p[k])
+                if (a > 0) != (b > 0): out.append(p[k] + (p[(k + 1) % 3] - p[k]) * a / (a - b))
+            if len(out) > 2: cut.append(shapely.Polygon(out).buffer(.02))
+    g = water.difference(shapely.union_all(cut)); log(f"water: {water.area - g.area:.0f} m2 of {water.area:.0f} were bank"); return g
+
+
+def build(net, h, deck, dend, sheet, nsheet, dem, level):
     gx, gz = np.meshgrid(X0 + np.arange(NX) * CELL, Z0 + np.arange(NZ) * CELL); V = np.stack([gx.ravel(), gz.ravel()], 1)
-    D = dem.blurred(4.5)(V[:, 0], V[:, 1]); ua, ub = net.u[net.sa], net.u[net.sb]
+    D = dem.blurred(4.5)(V[:, 0], V[:, 1]); wl = np.where(level[1], level[0], np.inf).ravel(); D = np.where(D > wl + .1, wl, D); ua, ub = net.u[net.sa], net.u[net.sb]
     seat = deck & (np.minimum(dend[ua], dend[ub]) < SEAT - 1)
     ground = ~deck | seat; gs = np.nonzero(ground)[0]; bl = Blend(net, gs, h)
     H, G = bl(V, 45.0); near = np.isfinite(H); H = np.where(near, H, D)

@@ -13,7 +13,8 @@ const LAYER_LOOK: Record<DrapeLayer, [colour: number, style: number]> = {
   water: [PAL.water, G.Water], parking: [PAL.parking, G.Parking], path: [PAL.path, G.Path], sidewalk: [PAL.sidewalk, G.Sidewalk],
   road: [PAL.road, G.Road], highway: [PAL.highway, G.Highway], white: [PAL.paintWhite, G.Paint], yellow: [PAL.paintYellow, G.Paint],
 };
-const LANDCOVER = [PAL.grass, PAL.urban, PAL.park, PAL.water, PAL.woods].map(c => rgb(c));
+// The river bed is green like its banks: the water is a drape of its own, and blue corners would tint the slope above it.
+const LANDCOVER = [PAL.grass, PAL.urban, PAL.park, PAL.park, PAL.woods].map(c => rgb(c));
 
 function add(tiles: Tiles, t: number, buf: MeshBuf, mat: THREE.Material, order: number, name: string): THREE.Mesh {
   const m = new THREE.Mesh(buf.geometry(), mat);
@@ -66,7 +67,8 @@ export function buildDrapes(tiles: Tiles, sim: MapWorldSim, mats: Materials, t: 
       for (let n = d.i0; n < d.i0 + d.ni; n += 3) {
         if (style === G.Paint) {
           const px = (k: number) => cx + XZ[(d.v0 + I[n + k]) * 2] * k96, pz = (k: number) => cz + XZ[(d.v0 + I[n + k]) * 2 + 1] * k96;
-          if (onDeck((px(0) + px(1) + px(2)) / 3, (pz(0) + pz(1) + pz(2)) / 3)) {
+          // Any corner counts: the deck hides the part that lies under it, and a piece left out shows as a notch in the line.
+          if (onDeck((px(0) + px(1) + px(2)) / 3, (pz(0) + pz(1) + pz(2)) / 3) || onDeck(px(0), pz(0)) || onDeck(px(1), pz(1)) || onDeck(px(2), pz(2))) {
             let up = lifted.get(t);
             if (!up) lifted.set(t, up = new MeshBuf());
             up.paint(rgb(colour), style);

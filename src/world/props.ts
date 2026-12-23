@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import type { Landmark, V3 } from '../contracts';
 import { clamp, smoothstep } from '../core/math';
 import { PAL } from '../view/palette';
+import { onBridge, type RiverBridge } from './bridgeStyles';
 import { S, type Materials } from './materials';
 import { STRIDE, type MapFile } from './mapFile';
 import { MeshBuf, rgb } from './meshBuf';
@@ -38,12 +39,13 @@ function signalGeometry(): THREE.BufferGeometry {
   return b.geometry();
 }
 
-export function buildProps(tiles: Tiles, map: MapFile, mats: Materials) {
+/** `clear`: bridges whose steel stands where the lamp posts would. */
+export function buildProps(tiles: Tiles, map: MapFile, mats: Materials, clear: RiverBridge[]) {
   const near = treeGeometry(1), far = treeGeometry(0);
   const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), p = new THREE.Vector3(), s = new THREE.Vector3();
   const spread = (data: Float32Array, geo: THREE.BufferGeometry, name: string, place: (o: number) => void, lod: (m: THREE.InstancedMesh, d: number) => void) => {
     const by = new Map<number, number[]>();
-    for (let o = 0; o < data.length; o += STRIDE.prop) { const t = tiles.index(data[o], data[o + 2]); const l = by.get(t); if (l) l.push(o); else by.set(t, [o]); }
+    for (let o = 0; o < data.length; o += STRIDE.prop) { if (name === 'lamps' && clear.some(b => onBridge(b, data[o], data[o + 2]))) continue; const t = tiles.index(data[o], data[o + 2]); const l = by.get(t); if (l) l.push(o); else by.set(t, [o]); }
     by.forEach((list, t) => {
       const mesh = new THREE.InstancedMesh(geo, mats.structure, list.length);
       list.forEach((o, i) => { place(o); mesh.setMatrixAt(i, m4.compose(p, q, s)); });

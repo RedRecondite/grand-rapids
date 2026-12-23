@@ -1,6 +1,7 @@
 import './tuning.css';
 import type { Frame } from '../contracts';
 import { clamp, damp, MPH } from '../core/math';
+import { status } from './status';
 import { applyPreset, defaultTuning, PRESETS, T, TUNING_SCHEMA, type Knob, type Tuning, type TuningKey } from '../sim/tuning';
 
 type Values = Partial<Tuning>;
@@ -48,6 +49,7 @@ export class TuningPanel {
   private saved = load(); private canSave = true;
   private tele: { speed: Text; slip: Text; lat: Text; bar: HTMLElement } ; private lat = 0; private pvx = 0; private pvz = 0; private teleAt = 0;
   private _open = false;
+  private picked: TuningKey | null = null; private padHint: HTMLElement; // knob in hand on the D-pad
 
   constructor(root: HTMLElement) {
     // Pick up where the last visit left off
@@ -87,11 +89,12 @@ export class TuningPanel {
     this.io = h('div', 'tp-io', '', this.ioLabel, h('div', '', '', this.ioApply, button('Close', '', () => { this.io.hidden = true; }))); this.io.hidden = true;
     this.status = h('p', 'tp-status'); this.status.setAttribute('role', 'status');
 
+    this.padHint = h('p', 'tp-pad', 'D-pad: up and down pick a setting, left and right change it. Click the right stick to close.'); this.padHint.hidden = true;
     const list = h('div', 'tp-list');
     for (const k of TUNING_SCHEMA) this.addRow(k, list, button);
 
-    el.append(head, strip, h('div', 'tp-top', '', presets, slots, tools, this.io, this.status), list);
-    root.append(el);
+    el.append(head, strip, h('div', 'tp-top', '', presets, slots, tools, this.io, this.status), this.padHint, list);
+    root.append(el); status.tuning = this;
 
     // After a mouse or touch interaction hand the keyboard back to the game. Keyboard users keep their focus.
     el.addEventListener('pointerup', e => { const t = e.target as HTMLElement; if (t.matches('button, input[type=range]')) setTimeout(() => t.blur(), 0); });
@@ -115,6 +118,7 @@ export class TuningPanel {
   /** Optional: feeds the live readout. Call every frame; does nothing while closed. */
   update(frame?: Frame) {
     if (!frame || !this._open) return;
+    this.padHint.hidden = frame.device !== 'gamepad'; this.padNav();
     const c = frame.car, dt = Math.max(frame.dt, 1e-3);
     if (!frame.paused) {
       // Sideways acceleration (+ = right) measured from the actual path, so it reads the same in grip and drift. Ignores teleports and hits.
@@ -127,6 +131,21 @@ export class TuningPanel {
     const strip = this.el.querySelector<HTMLElement>('.tp-tele')!; if (strip.hidden) strip.hidden = false;
     this.tele.speed.data = String(Math.round(c.speed * MPH)); this.tele.slip.data = String(Math.round(Math.abs(c.slipAngle) * 57.3)); this.tele.lat.data = Math.abs(this.lat).toFixed(1);
     this.tele.bar.style.transform = `translateX(${clamp(this.lat / 5, -1, 1) * 25}%) scaleX(${Math.min(1, Math.abs(this.lat) / 5) / 2})`;
+  }
+
+  /** Tuning without letting go of the pad: the car stays drivable while the D-pad walks the knobs. */
+  private padNav() {
+    const n = status.nav, step = n.right ? 1 : n.left ? -1 : 0; if (!step && !n.up && !n.down) return;
+    const rows = [...this.rows.values()].filter(r => r.el.offsetParent), at = rows.findIndex(r => r.knob.key === this.picked);
+    if (!rows.length) return;
+    if (at < 0 || !step) {
+      const r = rows[at < 0 ? 0 : (at + (n.down ? 1 : -1) + rows.length) % rows.length];
+      for (const x of this.rows.values()) x.el.classList.toggle('picked', x === r);
+      this.picked = r.knob.key; r.el.scrollIntoView({ block: 'nearest' }); return;
+    }
+    // About forty presses from end to end, on the knob's own grid
+    const k = rows[at].knob, size = Math.max(1, Math.round((k.max - k.min) / 40 / k.step)) * k.step;
+    this.edit(k, clamp(+(T[k.key] + step * size).toFixed(4), k.min, k.max));
   }
 
   private addRow(k: Knob, list: HTMLElement, button: (l: string, t: string, f: () => void, c?: string) => HTMLButtonElement) {

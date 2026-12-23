@@ -68,3 +68,7 @@
 .tuning-panel input[type=range]::-moz-range-thumb { width: 16px; height: 16px; border-radius: 50%; background: var(--ink); border: 0; }
 .tuning-panel .changed input[type=range]::-webkit-slider-thumb { background: var(--hot); }
 .tuning-panel .changed input[type=range]::-moz-range-thumb { background: var(--hot); }
+
+/* The setting the D-pad is on */
+.tp-pad { padding: 7px 14px; font-size: 13px; color: #ffc78f; border-bottom: 1px solid var(--line); }
+.tp-row.picked { margin: 0 -8px; padding-inline: 8px; background: #ffffff24; border-radius: 4px; }

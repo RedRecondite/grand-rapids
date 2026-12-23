@@ -1,8 +1,9 @@
 /** In-game display. Every element remembers what it last showed, so the DOM is only touched when that changes. */
 import './ui.css';
 import type { BoostState, CarState, Frame, GameEvent, Landmark, Medal, RaceState, StuntLayout, WorldSim } from '../contracts';
-import { MPH, clamp } from '../core/math';
+import { MPH, clamp, wrapAngle } from '../core/math';
 import { nearStart } from '../game/race';
+import { notice } from './status';
 import { FullMap, Minimap, signText, type StuntProgress } from './minimap';
 
 const FT = 3.28084;
@@ -15,6 +16,16 @@ export function setSign(box: HTMLElement, name: string) {
   const s = signText(name); box.textContent = '';
   if (s.shield) { el('i', `shield ${s.shield.toLowerCase()}`, box, s.num); if (s.suffix) el('small', '', box, s.suffix); }
   else { el('b', '', box, s.main); if (s.suffix) { box.append(' '); el('small', '', box, s.suffix); } }
+}
+/** Change of direction (radians) between well before and well after the point `at` metres along the route (x,z pairs). */
+export function bendAcross(route: Float32Array, at: number): number {
+  const point = (d: number) => {
+    let i = 2, s = 0; for (; i < route.length - 2; i += 2) { const l = Math.hypot(route[i] - route[i - 2], route[i + 1] - route[i - 1]); if (s + l >= d) break; s += l; }
+    const dx = route[i] - route[i - 2], dz = route[i + 1] - route[i - 1], k = clamp((d - s) / (Math.hypot(dx, dz) || 1), 0, 1); return [route[i - 2] + dx * k, route[i - 1] + dz * k];
+  };
+  if (route.length < 4) return 0;
+  const near = Math.max(0, at - 80), a = point(near), b = point(near + 30), c = point(at + 45), d = point(at + 75);
+  return wrapAngle(Math.atan2(a[0] - b[0], a[1] - b[1]) - Math.atan2(c[0] - d[0], c[1] - d[1]));
 }
 export const MEDAL: Record<Medal, string> = { gold: 'Gold', silver: 'Silver', bronze: 'Bronze', none: 'No medal' };
 
@@ -63,6 +74,8 @@ export class Hud {
   private turns: Record<'left' | 'right', { e: HTMLElement; sign: HTMLElement; dist: Text; on: Flag; near: Flag; street: string }>;
   private count: HTMLElement; private countText = ''; private go = 0;
   private prompt: HTMLElement; private promptText = '';
+  private hint: Text; private hintOn: Flag;
+  private ahead = { street: '', dir: '', distance: 0, skip: false, shown: false };
   private touch: Flag; private phase = ''; private hidden: Flag;
   private driftDist = 0;
 
@@ -95,6 +108,7 @@ export class Hud {
     };
     this.turns = { left: turn('left'), right: turn('right') };
     this.count = el('div', 'count', r); this.prompt = el('div', 'prompt', r);
+    this.hint = new Text(el('div', 'hint', r)); this.hintOn = new Flag(this.hint.e, 'on');
     this.map = new FullMap(world, landmarks, layout, done); uiRoot.append(this.map.el);
 
     new ResizeObserver(() => this.mini.resize(this.mini.canvas.clientWidth)).observe(this.mini.canvas);
@@ -119,6 +133,7 @@ export class Hud {
     this.drawStreet(f.street, f.dt);
     this.drawRace(f);
     this.drawLive(car, f.boost, f.dt);
+    const say = notice(false); this.hint.set(say); this.hintOn.set(!!say);
     this.awards.step(f.dt);
     if (!this.map.open) this.mini.draw(f);
   }
@@ -156,7 +171,7 @@ export class Hud {
       if (a !== this.needleStep) { this.needleStep = a; this.needle.style.transform = `rotate(${a}deg)`; }
     }
     // Street-sign prompt on the side to turn to, early enough to react at any speed
-    const t = race.phase === 'racing' ? race.nextTurn : null, dir = t && t.dir !== 'straight' && t.distance < Math.max(150, car.speed * 4.5) ? t.dir : null;
+    const t = race.phase === 'racing' ? race.nextTurn : null, dir = t && t.dir !== 'straight' && this.turnDue(t, race.route, car.speed) ? t.dir : null;
     for (const side of ['left', 'right'] as const) {
       const w = this.turns[side], show = side === dir; w.on.set(show); if (!show) continue;
       if (t!.street !== w.street) { w.street = t!.street; setSign(w.sign, t!.street || (side === 'left' ? 'Left' : 'Right')); }
@@ -175,6 +190,19 @@ export class Hud {
       if (key) { this.prompt.textContent = ''; const to = `Race to ${d.finish.label}`;
         if (key === 'stop') el('span', '', this.prompt, `${to}: stop here`); else if (key === 'touch') el('span', '', this.prompt, `${to}: pause to start`); else { el('kbd', key, this.prompt, key === 'gamepad' ? 'A' : 'Enter'); el('span', '', this.prompt, to); } }
     }
+  }
+
+  /** Once up, a prompt stays until its turn is done: braking for the corner must not blink it off. */
+  private turnDue(t: NonNullable<RaceState['nextTurn']>, route: Float32Array, speed: number) {
+    const a = this.ahead;
+    if (t.street !== a.street || t.dir !== a.dir || t.distance > a.distance + 25) { a.street = t.street; a.dir = t.dir; a.shown = a.skip = false; }
+    a.distance = t.distance;
+    if (!a.shown && t.distance < Math.max(150, speed * 4.5)) {
+      a.shown = true;
+      // A roundabout bends left on the way to going straight on, along the same street
+      a.skip = signText(t.street).main === signText(this.street).main && Math.abs(bendAcross(route, t.distance)) < 0.6;
+    }
+    return a.shown && !a.skip;
   }
 
   /** Lines that count up while something is going on. */

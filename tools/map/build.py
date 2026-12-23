@@ -49,7 +49,7 @@ def main():
         log(f"  {more.sum()} slices cannot share a slope with their neighbour, made decks"); forced |= more; free = free2 if free is None else free | free2
     net.h_at = lambda e, f: h[net.u[e]] * (1 - f) + h[net.u[e + 1]] * f if e + 1 < net.ne and net.eid[e + 1] == net.eid[e] else h[net.u[e]]
     dend, ends = dk.end_distance(net, deck); sheet, ns = dk.sheets(net, deck, h, rel, P); log(f"decks: {net.slen[deck].sum() / 1000:.1f} km ({net.slen[net.sbr].sum() / 1000:.1f} km tagged as bridge), {len(ends)} ends")
-    T, ybase, D, seat = tr.build(net, h, deck, dend, sheet, ns, dem)
+    level = tr.water_level(water, dem, lambda g: mask(g, CELL, NX, NZ, 0)); T, ybase, D, seat = tr.build(net, h, deck, dend, sheet, ns, dem, level)
 
     # ground surfaces in plan
     ground = ~deck | seat; hwy = net.ecls[net.seid] <= RAMP; box = shapely.box(X0, Z0, X1, Z1)
@@ -65,7 +65,7 @@ def main():
     walk_src = shapely.union_all(np.r_[dk.quads(net, np.nonzero(~deck & city)[0], 2.6), shapely.buffer(js[jc], 2.6)])
     walk = co.clean(walk_src.difference(shapely.union_all([allroad, water])), .08).intersection(box)
     parking, paths = lots(osm, areas); top = shapely.union_all([allroad, walk]); parking = co.clean(parking.difference(shapely.union_all([top, water])).intersection(box), .15); paths = co.clean(paths.difference(shapely.union_all([top, parking, water])).intersection(box), .1)
-    wet = co.clean(water.intersection(box).difference(allroad), .1); log("sidewalks, parking, paths")
+    wet = co.clean(tr.shore(T, level, water.intersection(box)).difference(allroad), .1); log("sidewalks, parking, paths")
 
     # bridges
     D_ = bg.Decks(net, h, deck, dend, sheet, ns, T, allroad, allroad)
@@ -197,17 +197,30 @@ def lamp_filter(L, net, h):
     bad = (d < w + .15) & (np.isnan(y[pi]) | (np.abs(hs - y[pi]) < 4)); k = np.ones(len(L), bool); k[pi[bad]] = False; return L[k]
 
 
+def width_cuts(w, sl):
+    """Where to split a road whose width changes, so that lanes counted from the graph width lie on the painted ones."""
+    n = len(w) - 1; cum = np.r_[0, np.cumsum(sl)]; best = None
+    if w.max() - w.min() < .9 or cum[-1] < 60: return []
+    for k in range(1, n):
+        if min(cum[k], cum[-1] - cum[k]) < 28: continue
+        c = sum(np.abs(q - np.median(q)).sum() for q in (w[:k + 1], w[k:]))
+        if best is None or c < best[0]: best = (c, k)
+    if best is None or best[0] > .8 * np.abs(w - np.median(w)).sum(): return []
+    k = best[1]; return width_cuts(w[:k + 1], sl[:k]) + [k] + [k + q for q in width_cuts(w[k:], sl[k:])]
+
+
 def make_graph(net, h, deck, snodes):
-    """Split edges where a deck starts or ends so the deck flag is exact."""
+    """Split edges where a deck starts or ends so the deck flag is exact, and where the width changes for good."""
     nodes = [[round(float(net.ux[n, 0]), 2), round(float(h[n]), 2), round(float(net.ux[n, 1]), 2), int(n in set(snodes))] for n in range(net.nn)]; names, ni, E, pts, np_ = [], {}, [], [], 0
     for i, e in enumerate(net.edges):
         s0 = e.s0 - i; d = deck[s0:s0 + e.n]; cuts = [0] + [k for k in range(1, e.n) if d[k] != d[k - 1]] + [e.n]; a = net.nodeid[e.a]
+        cuts = sorted(set(cuts + [p + c for p, q in zip(cuts, cuts[1:]) for c in width_cuts(net.w[e.s0 + p:e.s0 + q + 1], net.slen[s0 + p:s0 + q])]))
         if e.name not in ni: ni[e.name] = len(names); names.append(e.name)
         for p, q in zip(cuts, cuts[1:]):
             k = np.arange(e.s0 + p, e.s0 + q + 1); xyz = np.column_stack([net.x[k, 0], h[net.u[k]], net.x[k, 1]])
             if q == e.n: b = net.nodeid[e.b]
             else: b = len(nodes); nodes.append([round(float(v), 2) for v in xyz[-1]] + [0])
-            E.append([a, b, round(float(2 * net.w[k].min()), 2), e.lanes, int(e.oneway), int(e.cls), ni[e.name], e.speed, int(d[p]), np_, len(k)]); pts.append(xyz); np_ += len(k); a = b
+            E.append([a, b, round(float(2 * min(np.median(net.w[k]), (1 if d[p] else 1.1) * net.w[k].min())), 2), e.lanes, int(e.oneway), int(e.cls), ni[e.name], e.speed, int(d[p]), np_, len(k)]); pts.append(xyz); np_ += len(k); a = b
     return dict(nodes=nodes, edges=E, names=names, classes=CLASSES), np.concatenate(pts)
 
 

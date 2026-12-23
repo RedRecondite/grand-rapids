@@ -131,11 +131,12 @@ export class TrafficView {
           if ( vFade < 0.999 && fract( 52.9829189 * fract( dot( floor( gl_FragCoord.xy ), vec2( 0.06711056, 0.00583715 ) ) ) ) > vFade ) discard;
           totalEmissiveRadiance += vLamp;`);
     };
+    const depth = new THREE.MeshDepthMaterial();   // not shared with plain meshes, or three re-derives its shader key on every switch
     for (const body of Object.keys(BODIES) as TrafficBody[]) {
       const g = build(body), mesh = new THREE.InstancedMesh(g, mat, TRAFFIC.pool), state = new THREE.InstancedBufferAttribute(new Float32Array(TRAFFIC.pool * 2), 2);
       state.setUsage(THREE.DynamicDrawUsage); g.setAttribute('aState', state); mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       mesh.setColorAt(0, this.c.set(0xffffff)); mesh.instanceColor!.setUsage(THREE.DynamicDrawUsage);
-      mesh.count = 0; mesh.castShadow = true; mesh.receiveShadow = true; mesh.frustumCulled = false; mesh.name = `traffic ${body}`;
+      mesh.count = 1; /* until the first update: lets the loading screen warm it up */ mesh.customDepthMaterial = depth; mesh.castShadow = true; mesh.receiveShadow = true; mesh.frustumCulled = false; mesh.name = `traffic ${body}`;
       this.batches.set(body, { mesh, state, n: 0 }); this.group.add(mesh);
     }
   }

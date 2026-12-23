@@ -35,7 +35,7 @@ void main() { float e = 1. - pow(abs(vS.x), 4.), a = vS.y * e * (.82 + .18 * cos
   #include <colorspace_fragment>
 }`,
     }));
-    this.mesh.frustumCulled = false; this.mesh.renderOrder = 1; this.mesh.visible = false;
+    this.mesh.frustumCulled = false; this.mesh.renderOrder = 1;   // hidden by the first flush; until then it can be warmed up
   }
 
   /** Call every frame for each wheel. strength <= 0 lifts the pen. (nx,ny,nz) = ground normal. */

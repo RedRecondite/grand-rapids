@@ -11,6 +11,9 @@ import { CAR, Surface, type Emit, type GroundHit, type PlayerCar, type Quat, typ
 import { clamp, dampAngle, lerp, mulberry32, quatFromYawNormal, quatIntegrate } from '../core/math';
 import { T } from './tuning';
 
+/** Math.hypot boxes every argument, which is garbage by the kilobyte when sixty cars move 120 times a second. */
+const hypot = (x: number, y: number, z = 0) => Math.sqrt(x * x + y * y + z * z);
+
 /** What the views may use on top of the shared contract. */
 export interface SimTrafficCar extends TrafficCar {
   /** 0..1 visibility, for dithered fade in/out */ fade: number;
@@ -108,9 +111,9 @@ export class TrafficSystem {
     const g = world.graph; let key = 0;
     this.info = g.edges.map(e => {
       const n = e.pts.length / 3, cum = new Float32Array(n), tx = new Float32Array(n), tz = new Float32Array(n), vmax = new Float32Array(n);
-      for (let i = 1; i < n; i++) cum[i] = cum[i - 1] + Math.hypot(e.pts[i * 3] - e.pts[i * 3 - 3], e.pts[i * 3 + 2] - e.pts[i * 3 - 1]);
+      for (let i = 1; i < n; i++) cum[i] = cum[i - 1] + hypot(e.pts[i * 3] - e.pts[i * 3 - 3], e.pts[i * 3 + 2] - e.pts[i * 3 - 1]);
       for (let i = 0; i < n; i++) {
-        const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), dx = e.pts[b * 3] - e.pts[a * 3], dz = e.pts[b * 3 + 2] - e.pts[a * 3 + 2], l = Math.hypot(dx, dz) || 1;
+        const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), dx = e.pts[b * 3] - e.pts[a * 3], dz = e.pts[b * 3 + 2] - e.pts[a * 3 + 2], l = hypot(dx, dz) || 1;
         tx[i] = dx / l; tz[i] = dz / l;
       }
       // speed the bends allow, spread out so that braking for them is gentle from either side
@@ -155,7 +158,7 @@ export class TrafficSystem {
   private outDir(ei: number, fromA: boolean): [number, number] {
     const e = this.world.graph.edges[ei], I = this.info[ei], n = I.cum.length; let k = 1;
     if (fromA) while (k < n - 1 && I.cum[k] < 12) k++; else while (k < n - 1 && I.L - I.cum[n - 1 - k] < 12) k++;
-    const a = fromA ? 0 : n - 1, b = fromA ? k : n - 1 - k, dx = e.pts[b * 3] - e.pts[a * 3], dz = e.pts[b * 3 + 2] - e.pts[a * 3 + 2], l = Math.hypot(dx, dz) || 1;
+    const a = fromA ? 0 : n - 1, b = fromA ? k : n - 1 - k, dx = e.pts[b * 3] - e.pts[a * 3], dz = e.pts[b * 3 + 2] - e.pts[a * 3 + 2], l = hypot(dx, dz) || 1;
     return [dx / l, dz / l];
   }
   private endNode(e: number, dir: number) { const E = this.world.graph.edges[e]; return dir > 0 ? E.b : E.a; }
@@ -202,7 +205,7 @@ export class TrafficSystem {
     let i = Math.min(n - 2, (sa / I.L * (n - 1)) | 0);
     while (i > 0 && I.cum[i] > sa) i--; while (i < n - 2 && I.cum[i + 1] < sa) i++;
     const t = (sa - I.cum[i]) / ((I.cum[i + 1] - I.cum[i]) || 1), a = i * 3;
-    let tx = I.tx[i] + (I.tx[i + 1] - I.tx[i]) * t, tz = I.tz[i] + (I.tz[i + 1] - I.tz[i]) * t; const l = Math.hypot(tx, tz) || 1; tx *= dir / l; tz *= dir / l;
+    let tx = I.tx[i] + (I.tx[i + 1] - I.tx[i]) * t, tz = I.tz[i] + (I.tz[i + 1] - I.tz[i]) * t; const l = hypot(tx, tz) || 1; tx *= dir / l; tz *= dir / l;
     p.fx = tx; p.fz = tz;
     p.x = P[a] + (P[a + 3] - P[a]) * t - tz * off; p.y = P[a + 1] + (P[a + 4] - P[a + 1]) * t; p.z = P[a + 2] + (P[a + 5] - P[a + 2]) * t + tx * off;
     this.vProfile = I.vmax[i] + (I.vmax[i + 1] - I.vmax[i]) * t;
@@ -253,7 +256,7 @@ export class TrafficSystem {
     return true;
   }
   private curve(o: Leg, x0: number, y0: number, z0: number, fx: number, fz: number, x3: number, y3: number, z3: number, gx: number, gz: number) {
-    const dx = x3 - x0, dz = z3 - z0, chord = Math.hypot(dx, dz), det = fx * gz - fz * gx; let a = chord * 0.38, b = a;
+    const dx = x3 - x0, dz = z3 - z0, chord = hypot(dx, dz), det = fx * gz - fz * gx; let a = chord * 0.38, b = a;
     if (Math.abs(det) > 0.35) {                       // handles towards where the lanes would cross give near-circular corners
       const p = (dx * gz - dz * gx) / det, q = (fx * dz - fz * dx) / det;
       if (p > 0.1 && q > 0.1 && p < 60 && q < 60) { a = Math.max(p * 0.58, chord * 0.15); b = Math.max(q * 0.58, chord * 0.15); }
@@ -264,7 +267,7 @@ export class TrafficSystem {
       const t = i / CN, m = 1 - t, A = m * m * m, B = 3 * m * m * t, C = 3 * m * t * t, D = t * t * t;
       const x = A * c[0] + B * c[2] + C * c[4] + D * c[6], z = A * c[1] + B * c[3] + C * c[5] + D * c[7]; o.px[i] = x; o.pz[i] = z;
       if (i) {
-        const sx = x - o.px[i - 1], sz = z - o.pz[i - 1], l = Math.hypot(sx, sz) || 1e-3; len += l;
+        const sx = x - o.px[i - 1], sz = z - o.pz[i - 1], l = hypot(sx, sz) || 1e-3; len += l;
         const ang = Math.abs(Math.atan2(pax * sz - paz * sx, pax * sx + paz * sz)); if (ang > 0.01) r = Math.min(r, l / ang);
         pax = sx / l; paz = sz / l;
       }
@@ -287,7 +290,7 @@ export class TrafficSystem {
 
   step(dt: number, player: PlayerCar, emit: Emit) {
     const ps = player.state;
-    if (!this.started || Math.hypot(ps.pos.x - this.lastX, ps.pos.z - this.lastZ) > 80) this.reset(player); // first step, or a teleport
+    if (!this.started || hypot(ps.pos.x - this.lastX, ps.pos.z - this.lastZ) > 80) this.reset(player); // first step, or a teleport
     this.lastX = ps.pos.x; this.lastZ = ps.pos.z;
     if ((this.tick += dt) >= TICK) { this.decide(player, this.tick); this.tick = 0; }
     for (const c of this.cars) if (c.active) { if (c.mode === 'drive') this.drive(c, dt); else this.tumble(c, dt); }
@@ -324,11 +327,11 @@ export class TrafficSystem {
     if ((body === 'bus' && E.cls !== 'primary' && E.cls !== 'secondary') || (body === 'truck' && (E.cls === 'residential' || E.cls === 'service'))) body = 'sedan';
     const B = BODIES[body], sTravel = dir > 0 ? this.slotS[k] : I.L - this.slotS[k], u = sTravel + (this.rnd() - 0.5) * 50 - l.s0;
     if (u < B.hl + 1.1 || u > l.L - B.hl) return false;
-    this.at(e, dir, l.off, l.s0 + u); const x = this.p.x, z = this.p.z, dx = x - s.pos.x, dz = z - s.pos.z, d = Math.hypot(dx, dz);
+    this.at(e, dir, l.off, l.s0 + u); const x = this.p.x, z = this.p.z, dx = x - s.pos.x, dz = z - s.pos.z, d = hypot(dx, dz);
     const sp = s.speed, ahead = sp > 6 ? (dx * s.vel.x + dz * s.vel.z) / (d * sp) : -(dx * Math.sin(s.yaw) + dz * Math.cos(s.yaw)) / d;
     if (d > TRAFFIC.spawnMax || d < (ahead > 0.2 ? minAhead : minSide)) return false;
     const vf = 0.92 + this.rnd() * 0.16 + (lanes > 1 ? (l.lane / (lanes - 1) - 0.5) * 0.14 : 0), v = Math.min(l.v * vf * T.trafficSpeed, this.vProfile, Math.sqrt(16 + 2 * TRAFFIC.cornerBrake * (l.L - u)));
-    for (const o of this.cars) if (o.active) { const q = Math.hypot(o.x - x, o.z - z); if (q < 14 || (q < 14 + v * 1.4 && o.mode === 'drive' && o.legs[0].key === l.key)) return false; }
+    for (const o of this.cars) if (o.active) { const q = hypot(o.x - x, o.z - z); if (q < 14 || (q < 14 + v * 1.4 && o.mode === 'drive' && o.legs[0].key === l.key)) return false; }
     c.active = true; c.mode = 'drive'; c.id = this.nextId++; c.body = body; c.halfWidth = B.hw; c.halfLength = B.hl; c.height = B.h; c.heavy = B.heavy;
     const paints = B.heavy > 0.5 ? HEAVY_PAINTS : PAINTS; c.color = paints[(this.rnd() * paints.length) | 0];
     c.n = 1; c.u = u; l.claimed = true; l.tl = 0; l.fromKey = -1; c.prevKey = -1; c.ended = false; c.vf = vf; c.speed = v; c.acc = 0; c.wait = 0; c.stuck = 0; c.braking = false; c.brakeHold = 0; c.leaving = false;
@@ -341,7 +344,7 @@ export class TrafficSystem {
     const s = player.state, sp = s.speed, hx = sp > 6 ? s.vel.x / sp : -Math.sin(s.yaw), hz = sp > 6 ? s.vel.z / sp : -Math.cos(s.yaw), want = this.target(); let n = 0, spare: Car | null = null, spareD = 0;
     for (const c of this.cars) {
       if (!c.active) continue;
-      const dx = c.x - s.pos.x, dz = c.z - s.pos.z, d = Math.hypot(dx, dz), ahead = (dx * hx + dz * hz) / (d || 1);
+      const dx = c.x - s.pos.x, dz = c.z - s.pos.z, d = hypot(dx, dz), ahead = (dx * hx + dz * hz) / (d || 1);
       if (c.mode === 'drive') {
         if (d > TRAFFIC.despawn || (ahead < -0.3 && d > TRAFFIC.despawnBehind && sp > 15)) { c.active = false; continue; }
         c.stuck = c.speed < 0.3 ? c.stuck + dt : 0;
@@ -520,7 +523,7 @@ export class TrafficSystem {
     const d = Math.max(0, l.tl + c.u); let i = 0; while (i < CN - 1 && l.cum[i + 1] < d) i++;
     const t = clamp((i + (d - l.cum[i]) / ((l.cum[i + 1] - l.cum[i]) || 1)) / CN, 0, 1), m = 1 - t, A = m * m * m, B = 3 * m * m * t, C = 3 * m * t * t, D = t * t * t, q = l.c;
     c.x = A * q[0] + B * q[2] + C * q[4] + D * q[6]; c.z = A * q[1] + B * q[3] + C * q[5] + D * q[7]; c.roadY = q[8] + (q[9] - q[8]) * (d / l.tl);
-    const e = m * m, f = 2 * m * t, g = t * t, tx = e * (q[2] - q[0]) + f * (q[4] - q[2]) + g * (q[6] - q[4]), tz = e * (q[3] - q[1]) + f * (q[5] - q[3]) + g * (q[7] - q[5]), n = Math.hypot(tx, tz) || 1;
+    const e = m * m, f = 2 * m * t, g = t * t, tx = e * (q[2] - q[0]) + f * (q[4] - q[2]) + g * (q[6] - q[4]), tz = e * (q[3] - q[1]) + f * (q[5] - q[3]) + g * (q[7] - q[5]), n = hypot(tx, tz) || 1;
     c.fx = tx / n; c.fz = tz / n;
   }
   /** Sample the real ground now and then. The graph height keeps the query on the right level of a bridge. */
@@ -531,7 +534,7 @@ export class TrafficSystem {
   private place(c: Car, dt: number) {
     c.y = c.roadY + c.gOff; const yaw = Math.atan2(-c.fx, -c.fz); c.yaw = dt > 0 ? dampAngle(c.yaw, yaw, 13, dt) : yaw; c.vx = c.fx * c.speed; c.vy = 0; c.vz = c.fz * c.speed;
     const dive = clamp(c.acc * 0.0045, -0.03, 0.015); // nose dips under braking, which reads well from behind
-    let nx = c.nx - c.fx * dive, ny = c.ny, nz = c.nz - c.fz * dive; const n = Math.hypot(nx, ny, nz) || 1; nx /= n; ny /= n; nz /= n;
+    let nx = c.nx - c.fx * dive, ny = c.ny, nz = c.nz - c.fz * dive; const n = hypot(nx, ny, nz) || 1; nx /= n; ny /= n; nz /= n;
     quatFromYawNormal(c.yaw, nx, ny, nz, c.quat);
   }
 
@@ -552,7 +555,7 @@ export class TrafficSystem {
     if ((c.gt -= dt) <= 0) { c.gt = 0.03; c.gy = this.world.groundAt(c.cx, c.cz, c.cy + 0.6, this.hit) ? this.hit.y : -999; if (c.gy === -999) { c.active = false; return; } }
     if (c.cy - ext < c.gy) {
       c.cy = c.gy + ext; if (c.vy < -2) { const bite = 1 - Math.min(0.3, -c.vy * 0.03); c.vx *= bite; c.vz *= bite; c.vy *= -0.32; } else if (c.vy < 0) c.vy = 0;
-      const sp = Math.hypot(c.vx, c.vz), f = Math.max(0, 1 - (13 / Math.max(sp, 0.01) + 0.3) * dt); c.vx *= f; c.vz *= f;
+      const sp = hypot(c.vx, c.vz), f = Math.max(0, 1 - (13 / Math.max(sp, 0.01) + 0.3) * dt); c.vx *= f; c.vz *= f;
       // Rolling contact: a body on its side or roof picks up spin from the road, one on its wheels just slides. Heavy ones slide too.
       const k = 1 - Math.exp(-(uy > 0.75 ? 7 : 4) * dt), roll = uy > 0.75 ? 0 : clamp((sp - 6) / 14, 0, 1) * Math.min(1, 7.5 / Math.max(sp, 1)) * (1 - 0.85 * c.heavy);
       c.wx += (c.vz * roll - c.wx) * k; c.wz += (-c.vx * roll - c.wz) * k; c.wy *= Math.exp(-(uy > 0.75 ? 1.2 : 2.5) * dt);
@@ -563,13 +566,13 @@ export class TrafficSystem {
     }
     // Walls
     const R = 1.3; this.wallCar = c; this.world.wallsNear(c.cx - R, c.cz - R, c.cx + R, c.cz + R, this.onWall);
-    c.speed = Math.hypot(c.vx, c.vz); c.fx = -2 * (q.x * q.z + q.w * q.y); c.fz = -(1 - 2 * (q.x * q.x + q.y * q.y)); c.yaw = Math.atan2(-c.fx, -c.fz);
+    c.speed = hypot(c.vx, c.vz); c.fx = -2 * (q.x * q.z + q.w * q.y); c.fz = -(1 - 2 * (q.x * q.x + q.y * q.y)); c.yaw = Math.atan2(-c.fx, -c.fz);
     c.x = c.cx - 2 * (q.x * q.y - q.w * q.z) * hh; c.y = c.cy - (1 - 2 * (q.x * q.x + q.z * q.z)) * hh; c.z = c.cz - 2 * (q.y * q.z + q.w * q.x) * hh;
   }
   private readonly onWall = (w: Wall) => {
     const c = this.wallCar!; if (c.cy > w.y1 + 0.4 || c.cy < w.y0) return;
     const dx = w.bx - w.ax, dz = w.bz - w.az, t = clamp(((c.cx - w.ax) * dx + (c.cz - w.az) * dz) / (dx * dx + dz * dz || 1), 0, 1);
-    let nx = c.cx - w.ax - dx * t, nz = c.cz - w.az - dz * t; const d = Math.hypot(nx, nz); if (d > 1.3 || d < 1e-4) return;
+    let nx = c.cx - w.ax - dx * t, nz = c.cz - w.az - dz * t; const d = hypot(nx, nz); if (d > 1.3 || d < 1e-4) return;
     nx /= d; nz /= d; c.cx += nx * (1.3 - d); c.cz += nz * (1.3 - d);
     const vn = c.vx * nx + c.vz * nz; if (vn < 0) { c.vx -= nx * vn * 1.35; c.vz -= nz * vn * 1.35; c.vx *= 0.8; c.vz *= 0.8; c.wy += (this.rnd() - 0.5) * 4; }
   };
@@ -594,7 +597,7 @@ export class TrafficSystem {
       if (!c.active) continue; if (c.mode === 'knocked') wrecks = true;
       const dx = px - c.x, dz = pz - c.z, d2 = dx * dx + dz * dz; if (c.noHit > 0) c.noHit -= dt;
       if (d2 > 400) { if (d2 > 3600) c.passed = false; c.passGap = 99; c.approaching = false; continue; }
-      const rvx = s.vel.x - c.vx, rvz = s.vel.z - c.vz, rel = Math.hypot(rvx, rvz);
+      const rvx = s.vel.x - c.vx, rvz = s.vel.z - c.vz, rel = hypot(rvx, rvz);
       // Sub-step along the relative motion so that nothing tunnels, whatever dt is.
       const steps = Math.min(8, Math.ceil(rel * dt)) || 1, dy = py > c.y ? py - c.y - c.height : c.y - py - CAR.height; let gap = 99;
       for (let k = steps - 1; k >= 0; k--) {
@@ -603,7 +606,7 @@ export class TrafficSystem {
       }
       if (gap < 0 && dy < 0) { if (c.noHit <= 0) { this.contact(c, player, rel, emit); if (c.noHit > 0) { c.passed = true; } } continue; }
       if (c.mode !== 'drive' || c.fade < 0.5) continue;
-      c.passGap = Math.min(c.passGap, dy > 0 ? Math.hypot(Math.max(0, gap), dy) : gap);
+      c.passGap = Math.min(c.passGap, dy > 0 ? hypot(Math.max(0, gap), dy) : gap);
       const closing = dx * rvx + dz * rvz < 0; if (closing) c.approaching = true;
       else if (c.approaching) {                        // the moment of passing
         if (!c.passed && c.passGap < TRAFFIC.nearGap && rel > TRAFFIC.nearRel && s.speed > TRAFFIC.nearPlayer) {
@@ -664,7 +667,7 @@ export class TrafficSystem {
         if (!c.active || c.mode !== 'drive') continue;
         const dx = c.x - k.cx, dz = c.z - k.cz, r = 1.6 + c.halfWidth, l = dx * c.fx + dz * c.fz, w = dx * -c.fz + dz * c.fx;
         if (Math.abs(l) > c.halfLength + 1.6 || Math.abs(w) > r || Math.abs(c.y + c.height / 2 - k.cy) > c.height / 2 + 0.8) continue;
-        const d = Math.hypot(dx, dz) || 1, m = 0.55 * (1 - 0.6 * c.heavy), imp = k.speed;
+        const d = hypot(dx, dz) || 1, m = 0.55 * (1 - 0.6 * c.heavy), imp = k.speed;
         this.knock(c, c.vx * 0.4 + k.vx * m + dx / d * 3, 2 + imp * 0.05, c.vz * 0.4 + k.vz * m + dz / d * 3, k.vz * 0.08, (this.rnd() - 0.5) * 6, -k.vx * 0.08); c.noHit = 0.2;
         k.vx *= 0.6; k.vz *= 0.6; return;
       }

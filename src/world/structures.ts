@@ -8,12 +8,13 @@ import { Bld, STRIDE, type MapFile } from './mapFile';
 import { MeshBuf, rgb } from './meshBuf';
 import type { Tiles } from './tiles';
 import { weldDeck, type MapWorldSim } from './worldSim';
+import { BLUE, dressBridges, onBridge, SLAB, type RiverBridge } from './bridgeStyles';
 
-const SLAB = 1.2, BARRIER_H = 0.9, BARRIER_HALF = 0.16;
+const BARRIER_H = 0.9, BARRIER_HALF = 0.16;
 
 export class StructureBuilder {
   private readonly bufs = new Map<number, MeshBuf>();
-  constructor(private readonly tiles: Tiles, private readonly sim: MapWorldSim) {}
+  constructor(private readonly tiles: Tiles, private readonly sim: MapWorldSim, private readonly river: RiverBridge[]) {}
 
   private buf(x: number, z: number): MeshBuf {
     const t = this.tiles.index(x, z);
@@ -77,13 +78,17 @@ export class StructureBuilder {
     }
     // Outlines run counter-clockwise, so right of travel is off the bridge: the barrier overhangs like a coping.
     const E = map.deckEdges, concrete = rgb(PAL.barrier);
+    const blue = this.river.filter(b => b.kind === 'blue'), steel = rgb(BLUE);
     for (let o = 0; o < E.length; o += STRIDE.deckEdge)
-      this.buf(E[o], E[o + 2]).paint(concrete, S.Barrier).beam(E[o], E[o + 1] + BARRIER_H, E[o + 2], E[o + 3], E[o + 4] + BARRIER_H, E[o + 5], BARRIER_HALF, BARRIER_H + 0.15, 0.08);
+      this.buf(E[o], E[o + 2]).paint(blue.some(b => onBridge(b, E[o], E[o + 2])) ? steel : concrete, S.Barrier).beam(E[o], E[o + 1] + BARRIER_H, E[o + 2], E[o + 3], E[o + 4] + BARRIER_H, E[o + 5], BARRIER_HALF, BARRIER_H + 0.15, 0.08);
     const C = map.piers;
     for (let o = 0; o < C.length; o += STRIDE.pier) {
       const x = C[o], z = C[o + 1], h = C[o + 4];
+      // these stand on walls of their own; columns stay on the banks, where a car can touch them
+      if (this.river.some(b => C[o + 2] < b.water + 0.2 && Math.abs(C[o + 3] - b.deck((x - b.x) * b.dx + (z - b.z) * b.dz)) < 2 && onBridge(b, x, z))) continue;
       this.buf(x, z).paint(rgb(PAL.pier, 0.9), S.Plain).box(x - h, C[o + 2] - 1, z - h, x + h, C[o + 3], z + h);
     }
+    dressBridges(this.river, this.sim, (x, z) => this.buf(x, z));
   }
 
   /** Walls nothing else draws: barriers on the ground, and abutments that close the low end under a bridge. */

@@ -3,17 +3,21 @@ import './ui.css';
 import type { RaceState, UiInput } from '../contracts';
 import { PRESETS, T, defaultTuning, type TuningKey } from '../sim/tuning';
 import { MEDAL, clock, el } from './hud';
+import { notice, status } from './status';
 
 export interface ScreenCallbacks { onResume(): void; onStartRace(): void; onCancelRace(): void; onReset(): void; onPreset(id: string): void }
 type Kind = 'loading' | 'title' | 'pause' | 'finish';
 
 const PAD: [string, string][] = [
   ['Left stick', 'Steer'], ['RT', 'Gas'], ['LT', 'Brake, reverse'], ['LT + steer', 'Drift'], ['A or RB', 'Boost'], ['X or B', 'Handbrake'],
-  ['Right stick', 'Look around'], ['LB', 'Look back'], ['Y', 'Camera'], ['D-pad up', 'Map'], ['Back / View', 'Reset car'], ['Start', 'Pause'],
+  ['Right stick', 'Look around'], ['LB', 'Look back'], ['Y', 'Camera'], ['D-pad up', 'Map'], ['Back / View', 'Reset car'], ['Click right stick', 'Tuning panel'], ['Start', 'Pause'],
 ];
 const KEYS: [string, string][] = [
   ['Arrows / WASD', 'Drive'], ['Down + steer', 'Drift'], ['Shift', 'Boost'], ['Space', 'Handbrake'], ['C', 'Camera'], ['Q', 'Look back'],
   ['M', 'Map'], ['R', 'Reset car'], ['T', 'Tuning panel'], ['N', 'Mute'], ['Esc', 'Pause'],
+];
+const TOUCH: [string, string][] = [
+  ['Drag, left half', 'Steer'], ['Automatic', 'Gas'], ['Brake', 'Brake, reverse'], ['Drift + steer', 'Drift'], ['Boost', 'Hold to boost'], ['II', 'Pause, reset car'],
 ];
 
 /** The preset whose values are all in force, or '' after hand tuning. */
@@ -23,8 +27,8 @@ function activePreset(): string {
 }
 function controls(parent: HTMLElement) {
   const box = el('div', 'controls', parent);
-  for (const [title, rows] of [['Gamepad', PAD], ['Keyboard', KEYS]] as const) {
-    const col = el('section', '', box); el('h3', '', col, title); const dl = el('dl', '', col);
+  for (const [title, rows] of [['Gamepad', PAD], ['Keyboard', KEYS], ['Touch', TOUCH]] as const) {
+    const col = el('section', title.toLowerCase(), box); el('h3', '', col, title); const dl = el('dl', '', col);
     for (const [k, v] of rows) { el('dt', '', dl, k); el('dd', '', dl, v); }
   }
 }
@@ -33,6 +37,7 @@ export class Screens {
   private kind: Kind | null = null;
   private layer: HTMLElement; private bar: HTMLElement | null = null; private status: HTMLElement | null = null;
   private rows: HTMLButtonElement[][] = []; private row = 0; private col = 0;
+  private note: HTMLElement | null = null; private legend: HTMLElement | null = null; private shown = '';
   private openedAt = 0; private pressedAt = 0;
   /** Best guess when showPause() is called without the race. */
   private racing = false;
@@ -55,7 +60,7 @@ export class Screens {
   showTitle() {
     const b = this.begin('title'), left = el('div', 'lead', b); this.blades(left);
     const menu = el('nav', 'menu', left);
-    this.rows = [[this.button(menu, 'Start driving', () => this.leave(this.cb.onResume), 'primary')], [this.button(menu, 'Race the clock', () => this.race())]];
+    this.rows = [[this.button(menu, 'Start driving', () => this.leave(this.cb.onResume), 'primary')], [this.button(menu, 'Race the clock', () => this.race())]]; this.hints(left);
     const right = el('div', 'panel', b); el('h2', '', right, 'Controls'); controls(right);
     this.select(0, 0);
   }
@@ -67,6 +72,8 @@ export class Screens {
     this.rows = [[this.button(menu, 'Resume', () => this.leave(this.cb.onResume), 'primary')], [this.button(menu, on ? 'Restart race' : 'Start race', () => this.race())]];
     if (on) this.rows.push([this.button(menu, 'Quit race', () => this.quit())]);
     this.rows.push([this.button(menu, 'Reset car', () => this.leave(this.cb.onReset))]);
+    const tuning = status.tuning; if (tuning) this.rows.push([this.button(menu, tuning.open ? 'Close tuning panel' : 'Tuning panel', () => this.leave(() => { this.cb.onResume(); tuning.toggle(); }))]);
+    this.hints(left);
     const right = el('div', 'panel', b); el('h2', '', right, 'Handling');
     const seg = el('div', 'presets', right), blurb = el('p', 'blurb', right), items: HTMLButtonElement[] = [];
     const mark = () => { const id = activePreset(); items.forEach((x, i) => { x.classList.toggle('chosen', PRESETS[i].id === id); x.setAttribute('aria-pressed', String(PRESETS[i].id === id)); }); blurb.textContent = PRESETS.find(p => p.id === id)?.blurb ?? 'Your own settings from the tuning panel (T). Picking a preset replaces them'; };
@@ -87,13 +94,16 @@ export class Screens {
     const goals = el('dl', 'goals', box);
     for (const m of ['gold', 'silver', 'bronze'] as const) { const g = el('div', race.time <= d[m] ? 'got' : '', goals); g.dataset.medal = m; el('dt', '', g, MEDAL[m]); el('dd', '', g, clock(d[m], 0)); }
     const menu = el('nav', 'menu across', box);
-    this.rows = [[this.button(menu, 'Retry', () => this.race(), 'primary'), this.button(menu, 'Free roam', () => this.quit())]];
+    this.rows = [[this.button(menu, 'Retry', () => this.race(), 'primary'), this.button(menu, 'Free roam', () => this.quit())]]; this.hints(box);
     this.select(0, 0);
   }
 
   /** Call every frame while open. */
   handle(ui: UiInput) {
-    if (!this.kind || this.kind === 'loading' || performance.now() - this.openedAt < 150) return;   // the press that opened it must not close it
+    if (!this.kind || this.kind === 'loading') return;
+    this.drawHints();
+    // The press that opened it must not close it, and a thumb still working the boost at the finish must not pick Retry
+    if (performance.now() - this.openedAt < (this.kind === 'finish' ? 900 : 150)) return;
     if (ui.up) this.select(this.row - 1, this.col); if (ui.down) this.select(this.row + 1, this.col);
     if (ui.left) this.select(this.row, this.col - 1); if (ui.right) this.select(this.row, this.col + 1);
     if (ui.confirm) { this.rows[this.row]?.[this.col]?.click(); return; }
@@ -106,8 +116,17 @@ export class Screens {
   private quit() { this.racing = false; this.leave(this.cb.onCancelRace); }
   private leave(cb: () => void) { this.hide(); cb.call(this.cb); }
 
+  /** Which buttons work this menu on the device in hand, and what else needs doing (sound, blocked gamepad). */
+  private hints(parent: HTMLElement) { this.legend = el('p', 'legend', parent); this.note = el('p', 'note', parent); this.shown = ''; this.drawHints(); }
+  private drawHints() {
+    const d = status.device, text = notice(this.kind === 'title'), key = d + text; if (!this.note || !this.legend || key === this.shown) return;
+    this.shown = key; this.note.textContent = text; this.layer.dataset.device = d; this.legend.textContent = '';
+    const pad = d === 'gamepad', back = this.kind === 'title' ? '' : this.kind === 'pause' ? 'Resume' : 'Free roam';
+    if (d !== 'touch') for (const [k, v] of [[pad ? 'A' : 'Enter', 'Select'], [pad ? 'B' : 'Esc', back]]) if (v) { const s = el('span', '', this.legend); el('kbd', pad ? `pad ${k.toLowerCase()}` : '', s, k); s.append(v); }
+  }
+
   private begin(kind: Kind): HTMLElement {
-    this.kind = kind; this.openedAt = performance.now(); this.rows = []; this.layer.textContent = ''; this.layer.dataset.kind = kind; this.layer.hidden = false; this.root.classList.add('screen-open');
+    this.kind = kind; this.openedAt = performance.now(); this.rows = []; this.note = this.legend = null; this.layer.textContent = ''; this.layer.dataset.kind = kind; this.layer.hidden = false; this.root.classList.add('screen-open');
     return el('div', 'inner', this.layer);
   }
   /** The title, as the pair of street blades you would find on a corner downtown. */

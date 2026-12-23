@@ -9,6 +9,7 @@ import { inflate, parseMap, readBytes, STRIDE } from './mapFile';
 import { makeMaterials, makeNoise, makeSky, SHADOW_RADIUS, SUN_DIR, uniforms } from './materials';
 import type { MeshBuf } from './meshBuf';
 import { buildProps, Labels } from './props';
+import { riverBridges } from './bridgeStyles';
 import { StructureBuilder } from './structures';
 import { Tiles } from './tiles';
 import { MapWorldSim } from './worldSim';
@@ -117,7 +118,7 @@ export async function loadWorld(onProgress: (f: number, label: string) => void):
   }
   await step(0.7, 'Building bridges', true);
   buildDecks(tiles, sim, mats, lifted);
-  const structures = new StructureBuilder(tiles, sim), nb = map.bldInfo.length / STRIDE.bld;
+  const river = riverBridges(sim), structures = new StructureBuilder(tiles, sim, river), nb = map.bldInfo.length / STRIDE.bld;
   structures.bridges();
   structures.looseWalls();
   for (let b = 0; b < nb; b += 400) {
@@ -126,7 +127,7 @@ export async function loadWorld(onProgress: (f: number, label: string) => void):
   }
   structures.finish(mats);
   await step(0.94, 'Planting trees', true);
-  buildProps(tiles, map, mats);
+  buildProps(tiles, map, mats, river.filter(b => b.kind === 'truss'));
   // Nothing in here ever moves.
   root.traverse(o => { o.matrixAutoUpdate = false; });
   root.updateMatrixWorld(true);

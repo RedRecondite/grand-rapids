@@ -53,10 +53,10 @@ export interface PadLike { readonly mapping: string; readonly id: string; readon
 
 export interface PadState {
   lx: number; ly: number; rx: number; ry: number; lt: number; rt: number;
-  a: boolean; b: boolean; x: boolean; y: boolean; lb: boolean; rb: boolean; back: boolean; start: boolean;
+  a: boolean; b: boolean; x: boolean; y: boolean; lb: boolean; rb: boolean; back: boolean; start: boolean; /** right stick click */ r3: boolean;
   up: boolean; down: boolean; left: boolean; right: boolean;
 }
-export const emptyPad = (): PadState => ({ lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, a: false, b: false, x: false, y: false, lb: false, rb: false, back: false, start: false, up: false, down: false, left: false, right: false });
+export const emptyPad = (): PadState => ({ lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, a: false, b: false, x: false, y: false, lb: false, rb: false, back: false, start: false, r3: false, up: false, down: false, left: false, right: false });
 
 /** Trigger axes rest at -1 but browsers report 0 until the first movement, so ignore them until they have moved. */
 export interface TriggerMemo { lt: boolean; rt: boolean }
@@ -72,7 +72,7 @@ export function readPad(p: PadLike, memo: TriggerMemo, o: PadState): PadState {
     o.x = btn(p, 2); o.y = btn(p, 3);
     o.rx = ax(p, 2); o.ry = ax(p, 3);
     o.lt = trigger(value(p, 6)); o.rt = trigger(value(p, 7));
-    o.back = btn(p, 8); o.start = btn(p, 9);
+    o.back = btn(p, 8); o.start = btn(p, 9); o.r3 = btn(p, 11);
     o.up = btn(p, 12); o.down = btn(p, 13); o.left = btn(p, 14); o.right = btn(p, 15);
     return o;
   }
@@ -88,7 +88,7 @@ export function readPad(p: PadLike, memo: TriggerMemo, o: PadState): PadState {
   if (sony && hid) { o.x = btn(p, 0); o.a = btn(p, 1); o.b = btn(p, 2); o.y = btn(p, 3); }
   else if (sony) { o.y = btn(p, 2); o.x = btn(p, 3); }
   else { o.x = btn(p, 2); o.y = btn(p, 3); }
-  o.back = btn(p, longLayout ? 8 : 6); o.start = btn(p, longLayout ? 9 : 7);
+  o.back = btn(p, longLayout ? 8 : 6); o.start = btn(p, longLayout ? 9 : 7); o.r3 = btn(p, longLayout ? 11 : 10);
   if (hid) {
     // One axis encodes eight directions clockwise from up (-1) in steps of 2/7; anything above 1 is centred.
     const h = ax(p, 9), d = h > 1.05 || h === 0 ? -1 : Math.round((h + 1) * 3.5);

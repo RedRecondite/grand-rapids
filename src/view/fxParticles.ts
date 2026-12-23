@@ -58,8 +58,10 @@ export class Pool {
     const g = this.geo = new THREE.InstancedBufferGeometry(); g.index = base.index; for (const k in base.attributes) g.setAttribute(k, base.attributes[k]);
     g.setAttribute('iA', new THREE.InterleavedBufferAttribute(this.buf, 4, 0)); g.setAttribute('iB', new THREE.InterleavedBufferAttribute(this.buf, 4, 4));
     g.setAttribute('iC', new THREE.InterleavedBufferAttribute(this.buf, 4, 8)); g.setAttribute('iD', new THREE.InterleavedBufferAttribute(this.buf, 4, 12));
-    g.setAttribute('iE', new THREE.InterleavedBufferAttribute(this.buf, 3, 16)); g.instanceCount = 0;
-    this.mesh = new THREE.Mesh(g, material); this.mesh.frustumCulled = false; this.mesh.renderOrder = order; this.mesh.visible = false;
+    g.setAttribute('iE', new THREE.InterleavedBufferAttribute(this.buf, 3, 16)); g.instanceCount = 1;
+    // Visible with one dead particle until the first flush: the warm-up draw behind the loading screen then compiles the
+    // shader and uploads the buffers, instead of the first crash doing it mid-drive.
+    this.mesh = new THREE.Mesh(g, material); this.mesh.frustumCulled = false; this.mesh.renderOrder = order;
   }
 
   spawn(): void {
@@ -91,9 +93,12 @@ export class Pool {
 
 const quad = () => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3)); g.setIndex([0, 1, 2, 0, 2, 3]); return g; };
 
+/** Eight-sided billboard round the visible part of a puff: a square would spend 30 % of its pixels on nothing. */
+const octagon = (r: number) => { const g = new THREE.BufferGeometry(), p: number[] = []; for (let i = 0; i < 8; i++) { const a = (i + 0.5) / 4 * Math.PI, k = r / Math.cos(Math.PI / 8); p.push(Math.cos(a) * k, Math.sin(a) * k, 0); } g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); g.setIndex([0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5, 0, 5, 6, 0, 6, 7]); return g; };
+
 /** Soft puffs: tyre smoke, dust, spray. */
 export function smokePool(capacity: number, atlas: THREE.Texture): Pool {
-  return new Pool(capacity, quad(), new THREE.ShaderMaterial({
+  return new Pool(capacity, octagon(0.9), new THREE.ShaderMaterial({
     transparent: true, depthWrite: false, uniforms: { ...FXU, uMap: { value: atlas } },
     vertexShader: ATTR + /* glsl */`
 uniform vec3 uWind; varying vec2 vUv; varying vec4 vCol; varying float vH;
@@ -108,8 +113,8 @@ void main() {
   vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]), up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
   vec3 wp = p + right * q.x + up * q.y; vH = (wp.y - iC.w) / max(.12, size * .35);
   vec4 mv = viewMatrix * vec4(p, 1.);
-  float a = iD.w * smoothstep(0., .1, f) * pow(1. - f, 1.4) * smoothstep(1.2, 4., -mv.z);
-  if (a < .004) { ${DEAD} }
+  float a = iD.w * smoothstep(0., .1, f) * pow(1. - f, 1.4) * smoothstep(1.8, 4.6, -mv.z) - .012;      // puffs at the lens and nearly dead ones cost the most and show the least
+  if (a < .002) { ${DEAD} }
   vCol = vec4(iD.rgb, a);
   float v = floor(fract(iC.z * 7.31) * 4.); vUv = (position.xy * .485 + .5 + vec2(mod(v, 2.), floor(v / 2.))) * .5;
   gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.);
@@ -205,7 +210,7 @@ void main() { float e = (1. - vQ.y * vQ.y) * (1. - vQ.x * vQ.x); gl_FragColor = 
   ${OUT_ADD}
 }`,
     }));
-    this.mesh.frustumCulled = false; this.mesh.renderOrder = 25; this.mesh.visible = false;
+    this.mesh.frustumCulled = false; this.mesh.renderOrder = 25;   // hidden by the first update; until then it can be warmed up
   }
   update(amount: number, boost: number, vx: number, vy: number, vz: number, camera: THREE.Camera): void {
     this.mesh.visible = amount > 0.01; if (!this.mesh.visible) return;

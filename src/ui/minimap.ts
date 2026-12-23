@@ -2,6 +2,7 @@
 import type { CarState, Frame, Landmark, RaceDef, RaceState, RoadClass, RoadEdge, RoadGraph, StuntLayout, WorldSim } from '../contracts';
 import { PAL } from '../view/palette';
 import { clamp, damp } from '../core/math';
+import { status } from './status';
 
 const FONT = '"Barlow Condensed","Avenir Next Condensed","Roboto Condensed","Arial Narrow","Liberation Sans Narrow",sans-serif';
 const hex = (c: number) => '#' + c.toString(16).padStart(6, '0');
@@ -134,6 +135,7 @@ export class Minimap {
 export class FullMap {
   readonly el = document.createElement('div');
   open = false;
+  private tip = document.createElement('p');
   private base = document.createElement('canvas'); private over = document.createElement('canvas'); private text = document.createElement('canvas');
   private b: { x: number; z: number; w: number; h: number };
   private k = 1; private ox = 0; private oy = 0; private counts: HTMLElement[] = []; private race: RaceDef | null = null; private since = 0;
@@ -152,11 +154,11 @@ export class FullMap {
       if (cls === 'start') startMark(x, 20); else if (cls === 'finish') flagPath(x, 20); else if (cls === 'ramp') rampMark(x, 17); else if (cls === 'gate') slabMark(x, 17, COL.gate, 0.35); else slabMark(x, 17, COL.billboard, 0.6);
       row.append(c, t, n); key.append(row); this.counts.push(n);
     }
-    const tip = document.createElement('p'); tip.textContent = 'M or D-pad up to close'; key.append(tip);
+    key.append(this.tip);
     this.el.append(stage, key);
     addEventListener('resize', () => { if (this.open) this.render(); });
   }
-  toggle(race: RaceState) { this.open = !this.open; this.el.hidden = !this.open; this.race = race.def; if (this.open) { this.render(); this.since = 1; } }
+  toggle(race: RaceState) { this.open = !this.open; this.el.hidden = !this.open; this.race = race.def; this.tip.textContent = status.device === 'gamepad' ? 'D-pad up to close' : 'M to close'; if (this.open) { this.render(); this.since = 1; } }
 
   private toX(x: number) { return (x - this.b.x) * this.k + this.ox; }
   private toY(z: number) { return (z - this.b.z) * this.k + this.oy; }

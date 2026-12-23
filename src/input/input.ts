@@ -1,6 +1,7 @@
 import type { DriveInput, InputDevice, InputSystem, UiInput } from '../contracts';
 import { emptyPad, keySteer, radialDeadzone, readPad, Repeater, stickSteer, type PadState, type TriggerMemo } from './pure';
 import { TouchControls } from './touch';
+import { LIKELY, status } from '../ui/status';
 
 type Action = 'gas' | 'brake' | 'left' | 'right' | 'boost' | 'handbrake' | 'lookBack' | 'camera' | 'map' | 'reset' | 'tuning' | 'mute' | 'esc' | 'enter';
 const KEYS: Record<string, Action> = {
@@ -11,7 +12,7 @@ const KEYS: Record<string, Action> = {
 };
 /** Keys that mean "I am playing on the keyboard now". T, M, N... do not, so a pad player can press them in passing. */
 const TAKES_OVER = new Set<Action>(['gas', 'brake', 'left', 'right', 'boost', 'handbrake', 'enter', 'esc']);
-const EDGE_BUTTONS = ['a', 'b', 'x', 'y', 'lb', 'rb', 'back', 'start', 'up', 'down', 'left', 'right'] as const;
+const EDGE_BUTTONS = ['a', 'b', 'x', 'y', 'lb', 'rb', 'back', 'start', 'r3', 'up', 'down', 'left', 'right'] as const;
 
 interface PadTrack { now: PadState; prev: PadState; memo: TriggerMemo; /** values when this pad last counted as touched */ ref: PadState; seen: boolean }
 
@@ -35,6 +36,7 @@ export class GameInput implements InputSystem {
   private retryAt = 0;
   private touch: TouchControls | null = null;
   private rep = { up: new Repeater(), down: new Repeater(), left: new Repeater(), right: new Repeater() };
+  private pad = { up: new Repeater(), down: new Repeater(), left: new Repeater(), right: new Repeater() };
   private rumbleEnd = 0; private rumbleLevel = 0; private rumbleAt = 0;
   private drive: DriveInput = { steer: 0, throttle: 0, brake: 0, handbrake: false, boost: false };
   private ui: UiInput = { reset: false, start: false, back: false, confirm: false, cancel: false, up: false, down: false, left: false, right: false, toggleTuning: false, toggleMap: false, nextCamera: false, mute: false, lookBack: false, lookX: 0, lookY: 0 };
@@ -42,7 +44,7 @@ export class GameInput implements InputSystem {
   private result: { drive: DriveInput; ui: UiInput; device: InputDevice };
 
   constructor(private canvasRoot: HTMLElement) {
-    this.device = 'keyboard';
+    this.device = LIKELY;
     this.result = { drive: this.drive, ui: this.ui, device: this.device };
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
@@ -86,8 +88,10 @@ export class GameInput implements InputSystem {
     ui.start = esc || tp || hit('start');
     ui.back = ui.cancel = esc || hit('b');
     ui.confirm = pressed.has('enter') || hit('a');
-    ui.toggleTuning = pressed.has('tuning');
-    ui.toggleMap = pressed.has('map') || hit('up');
+    ui.toggleTuning = pressed.has('tuning') || hit('r3');
+    // While the tuning panel is open the D-pad works its sliders
+    const tuning = !!status.tuning?.open; for (const d of ['up', 'down', 'left', 'right'] as const) status.nav[d] = this.pad[d].update(tuning && !!pad?.[d], dt);
+    ui.toggleMap = pressed.has('map') || (hit('up') && !tuning);
     ui.nextCamera = pressed.has('camera') || hit('y');
     ui.mute = pressed.has('mute');
     ui.lookBack = this.held('lookBack') || !!pad?.lb;
@@ -101,6 +105,7 @@ export class GameInput implements InputSystem {
 
     pressed.clear();
     this.result.device = this.device;
+    status.device = this.device; status.gamepadBlocked = this.gamepadBlocked; status.gamepadReady = !!pad;
     return this.result;
   }
 
@@ -163,8 +168,8 @@ export class GameInput implements InputSystem {
     const a = KEYS[e.code]; if (!a || e.ctrlKey || e.metaKey || e.altKey) return;
     const el = document.activeElement;
     if (isTextEntry(el)) return;
-    // Sliders and buttons in the tuning panel own the arrows, space and enter; only T still reaches the game.
-    if (a !== 'tuning' && el && el !== document.body && (el.tagName === 'INPUT' || el.closest('.tuning-panel'))) return;
+    // Sliders and buttons in the tuning panel own the arrows, space, enter and escape. Letters still drive.
+    if (/^(Arrow|Space|Enter|NumpadEnter|Escape)/.test(e.code) && el && el !== document.body && (el.tagName === 'INPUT' || el.closest('.tuning-panel'))) return;
     e.preventDefault(); // no page scrolling, and no native click on a focused menu button on top of ui.confirm
     if (e.repeat) return;
     this.codes.add(e.code); this.pressed.add(a);

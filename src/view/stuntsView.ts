@@ -15,6 +15,8 @@ const SHARD_X = 5, SHARD_Y = 4, SHARDS = SHARD_X * SHARD_Y * 2, SHARD_BURSTS = 4
 const M = new THREE.Matrix4(), P = new THREE.Vector3(), Q = new THREE.Quaternion(), S = new THREE.Vector3(), DQ = new THREE.Quaternion(), UP = new THREE.Vector3(0, 1, 0);
 const NONE = new THREE.Matrix4().makeScale(0, 0, 0);
 const hit = { y: 0, nx: 0, ny: 1, nz: 0, surface: 0 };
+/** Not shared with plain meshes, or three re-derives its shader key on every switch between the two. */
+const INSTANCED_DEPTH = new THREE.MeshDepthMaterial();
 
 export class StuntsView {
   readonly group = new THREE.Group();
@@ -24,13 +26,17 @@ export class StuntsView {
   private panels?: THREE.InstancedMesh; private shards?: Debris;
   private uvRect?: THREE.InstancedBufferAttribute; private nextBurst = 0;
   private gateWas: boolean[] = []; private boardWas: boolean[] = [];
-  private built = false; private lastTime = 0; private backlog = 0; private clock = 0;
+  private built = 0; private lastTime = 0; private backlog = 0; private clock = 0;
   private readonly rnd = mulberry32(99);
 
   constructor(private readonly layout: StuntLayout) { this.group.name = 'stunts'; }
 
+  /** Optional: builds the meshes now instead of on the first frame, so that the loading screen can warm them up. */
+  prepare(sys: StuntSystem): void { if (!this.built) this.build(sys); }
+
   update(frame: Frame, sys: StuntSystem): void {
-    if (!this.built) this.build(sys);
+    // Shards are drawn (shrunk to nothing) on the first frame: compiling their shader when the first billboard breaks would stutter.
+    if (!this.built) this.build(sys); else if (this.built === 1) { this.built = 2; this.shards?.settle(); }
     // Follow sim time (so hit-stop and slow motion apply) but paced by the frame, which hides the 120 Hz steps.
     this.backlog = clamp(this.backlog + frame.time - this.lastTime, 0, 0.1); this.lastTime = frame.time;
     const dt = Math.min(frame.dt, this.backlog); this.backlog -= dt; this.clock += dt;
@@ -52,7 +58,7 @@ export class StuntsView {
 
   // Needs the ground heights, which only the system knows, hence not in the constructor.
   private build(sys: StuntSystem) {
-    this.built = true;
+    this.built = 1;
     const { ramps, gates, billboards } = this.layout;
     if (ramps.length) {
       this.rampMesh = new THREE.Mesh(rampGeometry(sys.world.ramps), new THREE.MeshLambertMaterial({ map: rampTexture(), vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 }));
@@ -77,7 +83,7 @@ export class StuntsView {
       const tex = boardTexture(), geo = new THREE.BoxGeometry(1, 1, 1), face = lit(tex, 0.4);
       // edges use a sliver of the red border, so one material and one draw call do for all six sides
       const uv = geo.getAttribute('uv') as THREE.BufferAttribute; for (let v = 0; v < 16; v++) uv.setXY(v, 0.004, 0.5);
-      this.panels = new THREE.InstancedMesh(geo, face, billboards.length); this.panels.castShadow = true;
+      this.panels = new THREE.InstancedMesh(geo, face, billboards.length); this.panels.castShadow = true; this.panels.customDepthMaterial = INSTANCED_DEPTH;
       billboards.forEach((b, i) => {
         this.boardWas.push(false); this.panels!.setMatrixAt(i, this.panelMatrix(i, sys));
         for (const s of [-1, 1]) posts.push(postMatrix(b, s * (b.width / 2 + 0.14), sys.billboardY[i], b.bottom + b.height + 0.3, 0.28, 0));
@@ -91,7 +97,7 @@ export class StuntsView {
     }
     if (posts.length) {
       const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), new THREE.MeshLambertMaterial({ color: 0x5b5f66 }), posts.length);
-      posts.forEach((m, i) => mesh.setMatrixAt(i, m)); mesh.castShadow = true; this.group.add(mesh);
+      posts.forEach((m, i) => mesh.setMatrixAt(i, m)); mesh.castShadow = true; mesh.customDepthMaterial = INSTANCED_DEPTH; this.group.add(mesh);
     }
   }
 
@@ -167,7 +173,7 @@ class Debris {
     this.pos = new Float32Array(n * 3); this.vel = new Float32Array(n * 3); this.spin = new Float32Array(n * 3); this.size = new Float32Array(n * 3);
     this.rot = new Float32Array(n * 4); this.life = new Float32Array(n); this.floor = new Float32Array(n);
     for (let i = 0; i < n; i++) mesh.setMatrixAt(i, NONE);
-    mesh.frustumCulled = false; mesh.castShadow = !transient; mesh.visible = !transient;
+    mesh.frustumCulled = false; mesh.castShadow = !transient; mesh.customDepthMaterial = INSTANCED_DEPTH;
   }
   private write(i: number, shrink: number) {
     const o = i * 3, q = i * 4;
@@ -183,6 +189,7 @@ class Debris {
     const o = i * 3; this.vel[o] = vx; this.vel[o + 1] = vy; this.vel[o + 2] = vz; this.spin[o] = wx; this.spin[o + 1] = wy; this.spin[o + 2] = wz;
     this.life[i] = life; this.floor[i] = NaN; this.flying++; this.mesh.visible = true;
   }
+  settle() { if (this.transient && !this.flying) this.mesh.visible = false; }
   update(dt: number, world: WorldSim) {
     if (!this.flying || dt <= 0) return;
     const { pos, vel, spin, rot, life } = this, drag = Math.exp(-0.35 * dt); this.tick++;
@@ -204,7 +211,7 @@ class Debris {
       if (w > 0.05) { P.set(spin[o] / w, spin[o + 1] / w, spin[o + 2] / w); Q.fromArray(rot, q).premultiply(DQ.setFromAxisAngle(P, w * dt)).normalize().toArray(rot, q); }
       this.write(i, smoothstep(0, 0.4, life[i]));
     }
-    if (this.transient && !this.flying) this.mesh.visible = false;
+    this.settle();
   }
 }
 

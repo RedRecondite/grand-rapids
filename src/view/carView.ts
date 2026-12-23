@@ -30,10 +30,12 @@ export class CarView {
     add(parts.paint, paint, true); add(parts.trim, trim, true); add(parts.glass, glass, true);
     add(parts.runLamps, this.run, false); add(parts.brakeLamps, this.brakeMat, false); add(parts.headLamps, head, false);
 
+    // Own materials: three re-derives the shader key each time one material goes from a plain to an instanced mesh and back.
+    const rubber = trim.clone(), depth = new THREE.MeshDepthMaterial();
     const inst = (g: THREE.BufferGeometry) => {
-      const o = new THREE.InstancedMesh(g, trim, 4); o.instanceMatrix.setUsage(THREE.DynamicDrawUsage); o.castShadow = true; o.frustumCulled = false; this.body.add(o); return o;
+      const o = new THREE.InstancedMesh(g, rubber, 4); o.customDepthMaterial = depth; o.instanceMatrix.setUsage(THREE.DynamicDrawUsage); o.castShadow = true; o.frustumCulled = false; this.body.add(o); return o;
     };
-    this.wheels = inst(parts.wheel); this.wheelsBlur = inst(parts.wheelBlur); this.wheelsBlur.visible = false;
+    this.wheels = inst(parts.wheel); this.wheelsBlur = inst(parts.wheelBlur);   // both visible until the first update, so both get warmed up
 
     this.shadow = new THREE.Mesh(new THREE.PlaneGeometry(CAR.halfWidth * 3, CAR.halfLength * 3).rotateX(-Math.PI / 2),
       new THREE.MeshBasicMaterial({ map: contactShadowTexture(), color: 0x08090c, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 }));

@@ -1,3 +1,7 @@
+/* The game fills the page: the browser's own margin would leave a white edge and scroll bars */
+html, body { margin: 0; height: 100%; overflow: hidden; background: #1d232a; }
+#app canvas { display: block; }
+
 /* One unit everywhere: 1u = 1px at 1280x720, growing to 3px at 4K and never below 0.72px on phones. */
 .gr-ui {
   --u: clamp(0.72px, min(100vw / 1280, 100vh / 720), 4px);
@@ -65,6 +69,7 @@
 .shield.i { background: linear-gradient(#c22f3a 0 26%, #fff 26% 32%, #274b9f 32%); color: #fff; border: .06em solid #fff; border-radius: .25em .25em .75em .75em; padding-top: .32em; font-size: .92em; }
 .shield.us { background: #fff; color: #14181d; border-radius: .35em .35em .6em .6em; }
 .shield.m { background: #fff; color: #14181d; border-radius: .1em; }
+.turn .shield:is(.us, .m) { box-shadow: 0 0 0 .07em #14181d; }
 
 /* Turn prompts sit at the edge of vision, on the side to turn to */
 .turn { top: 31%; visibility: hidden; }
@@ -99,6 +104,25 @@
 .prompt.on { display: flex; }
 .prompt kbd { display: grid; place-items: center; min-width: calc(var(--u) * 36); height: calc(var(--u) * 36); padding: 0 calc(var(--u) * 9); background: var(--paper); color: var(--ink); font: 800 calc(var(--u) * 22)/1 var(--font); border-radius: calc(var(--u) * 6); }
 .prompt kbd.gamepad { background: #3f9b45; color: #fff; border-radius: 50%; padding: 0; }
+
+/* Things to do outside the game: sound, gamepad access */
+.hint { right: var(--r); top: var(--t); padding: calc(var(--u) * 7) calc(var(--u) * 16); background: var(--glass); border-radius: calc(var(--u) * 6); font: 600 max(calc(var(--u) * 19), 13px)/1 var(--font); white-space: nowrap; visibility: hidden; }
+.hint.on { visibility: inherit; }
+
+/* The tuning drawer covers the right edge: speed and right turns move in beside it, menus give up that strip */
+.tuning-panel:not([hidden]) ~ .hud { --r: calc(356px + var(--u) * 20); }
+.tuning-panel:not([hidden]) ~ .hud :is(.awards, .race, .plate, .prompt) { left: calc(50% - 178px); }
+.tuning-panel:not([hidden]) ~ .hud.touch .speed { display: none; }
+.gr-ui:has(.tuning-panel:not([hidden])) .screen { right: 356px; }
+.gr-ui:has(.tuning-panel:not([hidden])) .screen[data-kind="pause"] :is(.controls, .blurb + h2) { display: none; }
+.gr-ui:has(.tuning-panel:not([hidden])) .screen .panel { min-width: 0; }
+
+@media (max-width: 800px) { .tuning-panel:not([hidden]) ~ .hud :is(.speed, .awards, .hint) { display: none; } }
+/* Narrow windows: awards step aside for a turn prompt */
+@media (max-width: 1100px) { .hud:has(.turn.right.on) .awards { left: 37%; } .hud:has(.turn.left.on) .awards { left: 63%; } }
+@media (max-width: 2100px) { .tuning-panel:not([hidden]) ~ .hud:has(.turn.right.on) .awards { left: calc(40% - 178px); } }
+
+body:has(.screen-open) .tc { visibility: hidden; }
 
 /* Touch play: thumbs own both bottom corners and the pause button the top centre */
 .hud.touch .minimap { top: var(--t); bottom: auto; width: calc(var(--u) * 150); height: calc(var(--u) * 150); }
@@ -136,6 +160,13 @@
 .screen .panel { flex: 0 1 auto; min-width: calc(var(--u) * 520); padding: calc(var(--u) * 22) calc(var(--u) * 24); background: #14181dd9; border-radius: calc(var(--u) * 10); }
 .controls { display: grid; grid-template-columns: auto auto; justify-content: space-between; gap: calc(var(--u) * 24); font: 500 max(calc(var(--u) * 18), 11.5px)/1.2 var(--font); }
 .controls h3 { font: 700 max(calc(var(--u) * 20), 12px)/1 var(--font); color: var(--mute); margin-bottom: calc(var(--u) * 8); }
+.controls section { opacity: .55; } .screen[data-device="gamepad"] .controls .gamepad, .screen[data-device="keyboard"] .controls .keyboard, .controls .touch { opacity: 1; }
+.controls .touch, .screen[data-device="touch"] .controls :is(.gamepad, .keyboard) { display: none; } .screen[data-device="touch"] .controls .touch { display: block; }
+.legend { display: flex; gap: calc(var(--u) * 22); min-height: calc(var(--u) * 30); margin-top: calc(var(--u) * 26); font: 600 max(calc(var(--u) * 20), 13px)/1 var(--font); align-items: center; }
+.legend span { display: flex; align-items: center; gap: calc(var(--u) * 8); }
+.legend kbd { display: grid; place-items: center; min-width: 1.5em; height: 1.5em; padding: 0 .4em; box-sizing: border-box; background: var(--paper); color: var(--ink); font: inherit; font-weight: 800; border-radius: calc(var(--u) * 5); } .legend .pad { padding: 0; border-radius: 50%; color: #fff; } .legend .pad.a { background: #3f9b45; } .legend .pad.b { background: #c23b34; }
+.note { margin-top: calc(var(--u) * 12); min-height: 1.2em; max-width: calc(var(--u) * 330); font: 600 max(calc(var(--u) * 20), 13px)/1.2 var(--font); color: #ffd9a0; }
+.result .note { max-width: none; text-align: center; }
 .controls dl { display: grid; grid-template-columns: auto 1fr; gap: calc(var(--u) * 5) calc(var(--u) * 11); }
 .controls dt { font-weight: 700; white-space: nowrap; } 
 .controls dd { white-space: nowrap; color: #d9dee2; }
