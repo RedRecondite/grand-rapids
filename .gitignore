@@ -1,0 +1,6 @@
+node_modules/
+dist/
+tools/map/raw/
+tools/map/out/
+*.pyc
+__pycache__/
