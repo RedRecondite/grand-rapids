@@ -19,6 +19,7 @@ const BUMP = 0.17;           // suspension travel before the hard stop
 const STEP_UP = 0.9;         // tallest ledge the wheels climb
 const TURN_RADIUS = 5.6;     // tightest circle at crawling speed
 const CIRCLES = [1.32, 0, -1.32];
+const NATURAL_LAUNCH = 8;    // most upward speed a hill crest or river bank can give, m/s
 const CORNER_R = 0.55;       // collision radius against wall corners
 const wheel = (): WheelState => ({ comp: 0, spin: 0, steer: 0, contact: true, slip: 0, x: 0, y: 0, z: 0, surface: Surface.Road });
 
@@ -41,7 +42,7 @@ export class Vehicle implements PlayerCar {
   private pitch = 0; private roll = 0; private pitchV = 0; private rollV = 0;     // attitude of the body
   private leanP = 0; private leanR = 0; private leanPV = 0; private leanRV = 0;   // weight transfer on top of it
   private driftDir = 0; private beta = 0; private betaV = 0; private driftDist = 0; private driftIdle = 0;
-  private gripMul = 1; private wasBoost = false; private shiftDip = 0;
+  private bend = 0; private onRamp = 0; private brakeHeld = 0; private hbSign = 0; private wt = 0; private gripMul = 1; private wasBoost = false; private shiftDip = 0;
   private deflect = 0; private deflectYaw = 0; private hitCool = 0; private scrapeCool = 0;
   private wallTouch = false; private emit: Emit = () => {};
   private cx = 0; private cz = 0;   // circle under test in the wall visitor
@@ -97,18 +98,22 @@ export class Vehicle implements PlayerCar {
         a += push * (1 - Math.pow(Math.max(vf, 0) / top, 1.7)) * (this.shiftDip > 0 ? 0.55 : 1);
       } else if (vf > top) a -= (vf - top) * 0.45;      // long, satisfying run-out after boost
       if (throttle < 0.05 && !boosting && brake < 0.05) a -= Math.sign(vf) * Math.min(T.coast, Math.abs(vf) / dt);
-      const drivingBrake = s.drifting ? brake * 0.35 : brake;  // brake in a drift trims the line, it does not anchor the car
+      this.brakeHeld = brake > 0.25 ? this.brakeHeld + dt : 0; const drivingBrake = s.drifting ? brake * lerp(0.35, 0.85, smoothstep(0.2, 0.5, this.brakeHeld)) : brake;  // brake in a drift trims the line, it does not anchor the car
       if (brake > 0.02) {
         if (vf > 0.6) a -= T.brake * drivingBrake;
         else if (vf > -16) a -= T.accel * 0.75 * brake * (1 + vf / 16);
       }
       if (vf < 0 && throttle > 0.05) a += T.brake * 0.8 * throttle;
       if (s.surface === Surface.Grass && vf > 14) a -= T.grassDrag * clamp((vf - 14) / 20, 0, 1) * (boosting ? 0.5 : 1);
-      a -= T.gravity * this.slopeF * 0.35;              // hills matter, but never stall the car
+      // Streets: hills matter a little but never stall the car. Banks and bluffs: climbing costs its full price.
+      this.onRamp = s.surface === Surface.Ramp ? 0.3 : Math.max(0, this.onRamp - dt);
+      const steep = this.onRamp > 0 ? 0 : smoothstep(0.2, 0.4, this.slopeF);
+      a -= T.gravity * this.slopeF * lerp(0.35, 1.3, steep);
       vf += a * dt;
 
       // ── steering ──
       this.updateDrift(dt, vf, vr, steer, throttle, brake, input.handbrake, boosting);
+      if (s.drifting) { this.beta = wrapAngle(s.yaw - Math.atan2(-v.x, -v.z)) * this.driftDir; if (Math.abs(this.beta) > 1.35) this.endDrift(); }
       if (s.drifting) {
         const speed = Math.hypot(vf, vr), into = -steer * this.driftDir;  // +1 = steering into the slide
         const hb = input.handbrake ? 1 : 0;
@@ -119,7 +124,8 @@ export class Vehicle implements PlayerCar {
         this.beta += this.betaV * dt;
         let bend = T.driftTurn * (into >= 0 ? 0.42 + 0.58 * into : 0.42 + 0.58 * T.driftCounter * into) * clamp(Math.pow(42 / Math.max(speed, 8), 0.55), 0.62, 1.5) * (1 + 0.2 * hb + 0.15 * brake);
         bend = clamp(bend, -T.gripLimit * 1.15 / Math.max(speed, 1), T.gripLimit * 1.15 / Math.max(speed, 1));
-        const travel = Math.atan2(-v.x, -v.z) + this.driftDir * bend * dt;
+        this.bend = damp(this.bend, bend, 14, dt);
+        const travel = Math.atan2(-v.x, -v.z) + this.driftDir * this.bend * dt;
         const spd = Math.max(0, speed - (T.driftDrag * (this.beta / Math.max(T.driftAngle, 0.1)) * (boosting ? 0.4 : 1) + T.handbrakeDecel * hb) * dt);
         const yaw = travel + this.driftDir * this.beta;
         s.yawRate = damp(s.yawRate, wrapAngle(yaw - s.yaw) / dt, 60, dt);
@@ -127,18 +133,20 @@ export class Vehicle implements PlayerCar {
         v.x = -Math.sin(travel) * spd; v.z = -Math.cos(travel) * spd;
         this.driftDist += spd * dt; s.driftTime += dt;
       } else {
-        const av = Math.abs(vf), geo = av / TURN_RADIUS;
+        this.wt = this.wallTouch ? 0.2 : Math.max(0, this.wt - dt); const av = Math.abs(vf), geo = Math.max(av / TURN_RADIUS, this.wt > 0 && throttle > 0.3 && av < 6 ? 1.4 : 0);
         let rate = Math.min(geo, lerp(T.turnLow, T.turnHigh, Math.pow(clamp((av - 13) / Math.max(T.topSpeed - 13, 1), 0, 1.25), 0.62)));
         rate = Math.min(rate * (1 + 0.3 * brake), T.gripLimit / Math.max(av, 1));
         let grip = T.grip * this.gripMul, resp = Math.abs(steer) > Math.abs(s.yawRate) / Math.max(rate, 0.01) ? T.turnResponse : T.turnReturn;
-        if (input.handbrake && av > 3) {
-          rate = T.handbrakeTurn * clamp(av / 9, 0, 1) * clamp(32 / av, 0.5, 1); grip = 1.7; resp = 9;
-          vf -= Math.sign(vf) * Math.min(T.handbrakeDecel * dt, av); this.gripMul = 0.25;
+        if (!input.handbrake) this.hbSign = 0;
+        if (input.handbrake && Math.hypot(vf, vr) > 3) {
+          const hs = Math.hypot(vf, vr); if (!this.hbSign) this.hbSign = Math.sign(vf || 1);
+          rate = T.handbrakeTurn * clamp(hs / 6, 0, 1) * clamp(32 / hs, 0.5, 1); grip = 0.6; resp = 9;
+          const f = Math.max(0, 1 - T.handbrakeDecel * dt / Math.max(hs, 0.1)); vf *= f; vr *= f; this.gripMul = 0.25;
         }
-        s.yawRate = damp(s.yawRate, -steer * rate * Math.sign(vf || 1), resp, dt);
+        s.yawRate = damp(s.yawRate, -steer * rate * (this.hbSign || Math.sign(vf || 1)), resp, dt);
         if (this.deflect > 0) {                          // wall assist: swing the nose parallel to the wall
           this.deflect -= dt; const d = wrapAngle(this.deflectYaw - s.yaw);
-          s.yaw += d * (1 - Math.exp(-16 * T.wallAssist * dt)); s.yawRate *= Math.exp(-10 * dt);
+          s.yaw += clamp(d * (1 - Math.exp(-16 * T.wallAssist * dt)), -7 * dt, 7 * dt); s.yawRate *= Math.exp(-10 * dt);
         }
         // sideways velocity bleeds off, limited by the grip budget; part of it returns as forward speed
         const speed0 = Math.hypot(vf, vr);
@@ -181,17 +189,21 @@ export class Vehicle implements PlayerCar {
     const s = this.state;
     if (!s.drifting) {
       const tap = brake > 0.25 || handbrake;     // order does not matter: brake then steer, or steer then brake. Feather it to trail-brake
-      if (tap && Math.abs(steer) > T.driftEntry && vf > (handbrake ? 24 : 17)) {
+      if (tap && Math.abs(steer) > (this.brakeHeld > 0.35 && !handbrake ? Math.max(T.driftEntry, 0.85) : T.driftEntry) && vf > (handbrake ? 24 : 17)) {
         s.drifting = true; s.driftTime = 0; this.driftDist = 0; this.driftIdle = 0;
         this.driftDir = -Math.sign(steer);
         this.beta = wrapAngle(s.yaw - Math.atan2(-s.vel.x, -s.vel.z)) * this.driftDir;
-        this.betaV = Math.max(0, s.yawRate * this.driftDir) * 0.5 + 0.6;  // immediate, visible break-away
+        this.bend = s.yawRate * this.driftDir; this.betaV = 0.6;  // immediate, visible break-away
         this.deflect = 0; this.emit({ type: 'driftStart' });
       }
       return;
     }
     const into = -steer * this.driftDir;
-    const idle = (into < 0.12 && brake < 0.2 && !handbrake) || (throttle < 0.1 && !boosting && brake < 0.1 && !handbrake);
+    // flick: stick clearly to the other side plus brake/handbrake swings the tail across into the opposite slide
+    if (into < -T.driftEntry && (brake > 0.25 && this.brakeHeld < 0.35 || handbrake)) {
+      this.driftDir = -this.driftDir; this.beta = -this.beta; this.betaV = -this.betaV + 0.6; this.bend = -this.bend; this.driftIdle = 0; return;
+    }
+    const idle = (into < 0.12 && !handbrake) || (throttle < 0.1 && !boosting && brake < 0.1 && !handbrake);
     this.driftIdle = idle ? this.driftIdle + dt * (into < -0.3 ? 2 : 1) : 0;
     if (this.driftIdle > 0.3 && this.beta < 0.16) this.endDrift();
   }
@@ -253,7 +265,9 @@ export class Vehicle implements PlayerCar {
     }
   }
   private takeoff() {
-    const s = this.state; s.grounded = false; s.airTime = 0; this.emit({ type: 'takeoff', speed: s.speed });
+    const s = this.state;
+    if (this.onRamp <= 0) s.vel.y = Math.min(s.vel.y, NATURAL_LAUNCH);     // only built ramps throw the car high
+    s.grounded = false; s.airTime = 0; this.emit({ type: 'takeoff', speed: s.speed });
   }
 
   private attitude(dt: number, wasGrounded: boolean) {
@@ -266,8 +280,9 @@ export class Vehicle implements PlayerCar {
     } else {
       if (wasGrounded) { this.pitchV = clamp(this.pitchV, -0.5, 0.5); this.rollV *= 0.3; }
       // the nose gently follows the arc so that landings are flat; roll levels out
-      const hs = Math.hypot(s.vel.x, s.vel.z), arc = clamp(Math.atan2(s.vel.y, Math.max(hs, 6)) * 0.75, -0.5, 0.5);
-      this.pitchV += ((arc - this.pitch) * 9 - 5 * this.pitchV) * dt;
+      const hs = Math.hypot(s.vel.x, s.vel.z), fall = s.pos.y - this.gy, vd = -s.vel.y, tti = (-vd + Math.sqrt(Math.max(0, vd * vd + 2 * T.gravity * Math.max(fall, 0)))) / T.gravity,
+        arc = lerp(Math.atan(this.slopeF), clamp(Math.atan2(s.vel.y, Math.max(hs, 6)) * 0.6, -0.35, 0.5), smoothstep(0.15, 0.75, tti));
+      this.pitchV += ((arc - this.pitch) * 36 - 11 * this.pitchV) * dt;
       this.rollV += (-this.roll * 10 - 5 * this.rollV) * dt;
     }
     this.pitch += this.pitchV * dt; this.roll += this.rollV * dt;
@@ -299,7 +314,7 @@ export class Vehicle implements PlayerCar {
     const s = this.state, v = s.vel, sin = Math.sin(s.yaw), cos = Math.cos(s.yaw);
     s.yaw = wrapAngle(s.yaw);
     const vf = -v.x * sin - v.z * cos, vr = v.x * cos - v.z * sin;
-    s.forwardSpeed = vf; s.speed = Math.hypot(vf, vr, s.grounded ? 0 : v.y);
+    s.forwardSpeed = vf; s.speed = Math.hypot(vf, vr);     // over the ground, so the speedometer does not jump on landing
     s.slipAngle = Math.hypot(vf, vr) > 3 ? Math.atan2(vr, Math.abs(vf)) : 0;
     // yaw · pitch · roll
     const p = (this.pitch + this.leanP) / 2, r = (this.roll + this.leanR) / 2, y = s.yaw / 2;
@@ -346,13 +361,16 @@ export class Vehicle implements PlayerCar {
     // that is just sliding along it; the flat of the next piece moves the car over instead.
     const corner = raw < 0 || raw > 1, R = corner ? CORNER_R : CAR.halfWidth;
     if (d >= R) return;
+    let deep = R - d;
     if (d > 1e-4) { nx /= d; nz /= d; } else { const l = Math.sqrt(L) || 1; nx = -dz / l; nz = dx / l; if (nx * v.x + nz * v.z > 0) { nx = -nx; nz = -nz; } }
     if (corner && w.kind === WallKind.Barrier && (w.ends ?? 0) & (raw < 0 ? 1 : 2)) {
       // the bare end of a guard rail: slip past on the nearer side instead of being speared by it
       const sp = Math.hypot(v.x, v.z);
       if (sp > 4) { const rx = -v.z / sp, rz = v.x / sp, side = nx * rx + nz * rz >= 0 ? 1 : -1; nx = rx * side; nz = rz * side; v.x *= 0.985; v.z *= 0.985; }
     }
-    const deep = R - d, push = Math.min(deep, 0.05 + deep * 0.25); s.pos.x += nx * push; s.pos.z += nz * push; this.cx += nx * push; this.cz += nz * push;
+    // The far side of a building's wall is indoors: a car that rolled off the roof edge is moved out, never in.
+    if (w.solid && !corner) { const l = Math.sqrt(L), ox = -dz / l, oz = dx / l; if (nx * ox + nz * oz < 0) { nx = ox; nz = oz; deep = R + d; } }
+    const push = Math.min(deep, 0.05 + deep * 0.25); s.pos.x += nx * push; s.pos.z += nz * push; this.cx += nx * push; this.cz += nz * push;
     this.wallTouch = true;
     const vn = v.x * nx + v.z * nz; if (vn >= 0) return;
     const impact = -vn, sp = Math.hypot(v.x, v.z), head = impact / Math.max(sp, 0.1);
@@ -360,7 +378,7 @@ export class Vehicle implements PlayerCar {
     // the squarer the hit, the more of the remaining speed is lost
     const keep = 1 - T.wallScrub * smoothstep(0.2, 0.85, head); v.x *= keep; v.z *= keep;
     const tx = v.x, tz = v.z, tl = Math.hypot(tx, tz);
-    if (head < 0.8 && tl > 6 && impact > 0.8 && s.forwardSpeed > 0) { this.deflectYaw = Math.atan2(-tx, -tz); this.deflect = 0.2; }
+    if (head < 0.8 && tl > 6 && impact > 0.8 && s.forwardSpeed > 0) { this.deflectYaw = Math.atan2(-tx, -tz); this.deflect = 0.3; }
     this.gripMul = Math.min(this.gripMul, 0.12);   // or the tyres would steer the car straight back into the wall
     const x = this.cx - nx * R, z = this.cz - nz * R, y = s.pos.y + 0.5;
     if (impact > 3.5 && this.hitCool <= 0) {

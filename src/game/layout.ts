@@ -72,7 +72,6 @@ export const STUNTS: StuntLayout = {
     board(1374, 228.81, -1173.1, -3.124, 9, 4.5, 10.7),  // Union Hill Plunge
     board(-2476.7, 188.72, 44.1, 2.967, 9, 4.5, 6.9),  // Zoo Breakout
     board(254, 216.25, -1067.6, 1.591, 9, 4.5, 7.4),  // no ramp: off the end of Fairbanks Street, 31 m down the Belknap bluff
-    board(-54.6, 196.2, 1272.9, 1.653, 9, 4.5, 14.7),  // no ramp: Logan Street westbound, thrown up by the US-131 embankment
   ],
 };
 

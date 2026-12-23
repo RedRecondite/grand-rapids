@@ -18,6 +18,7 @@ import { MapWorldSim } from './worldSim';
 const CHUNKS_PER_TILE = 5;
 export const VIEW_FAR = 2900;
 
+
 export class WorldView {
   readonly group = new THREE.Group();
   readonly sun = new THREE.DirectionalLight(PAL.sun, 3.3);
@@ -25,6 +26,7 @@ export class WorldView {
   private readonly sky = makeSky();
   private readonly right = new THREE.Vector3();
   private readonly up = new THREE.Vector3();
+  private viewFar = VIEW_FAR; private fog: THREE.Fog | null = null;
   private readonly look = new THREE.Vector3();
 
   constructor(private readonly tiles: Tiles, private readonly labels: Labels) {
@@ -41,8 +43,14 @@ export class WorldView {
 
   attach(scene: THREE.Scene): void {
     scene.background = new THREE.Color(PAL.horizon);
-    scene.fog = new THREE.Fog(PAL.horizon, 500, VIEW_FAR);
+    scene.fog = this.fog = new THREE.Fog(PAL.horizon, 500, VIEW_FAR);
     scene.add(this.sky, this.fill, this.sun, this.sun.target);
+  }
+
+  /** Picture quality: metres of view and shadow map size. No shader is recompiled. */
+  setQuality(viewFar: number, shadow: number): void {
+    this.viewFar = viewFar; if (this.fog) { this.fog.near = viewFar * 0.17; this.fog.far = viewFar; }
+    const s = this.sun.shadow; if (s.mapSize.x !== shadow) { s.mapSize.set(shadow, shadow); s.map?.dispose(); s.map = null; }
   }
 
   /**
@@ -56,7 +64,9 @@ export class WorldView {
       if (o.frustumCulled) { culled.push(o); o.frustumCulled = false; }
     });
     const old = renderer.getRenderTarget();
-    renderer.setRenderTarget(target); renderer.render(scene, cam); renderer.setRenderTarget(old);
+    renderer.setRenderTarget(target);
+    // Twice: on the first frame three makes the shadow shaders before it has counted the lights, and again on the second.
+    renderer.render(scene, cam); renderer.render(scene, cam); renderer.setRenderTarget(old);
     for (const o of hidden) o.visible = false;
     for (const o of culled) o.frustumCulled = true;
     target.dispose();
@@ -66,13 +76,13 @@ export class WorldView {
     const cam = camera.position, u = uniforms;
     u.uTime.value += dt;
     this.sky.position.copy(cam);
-    this.tiles.update(cam.x, cam.z, VIEW_FAR);
+    this.tiles.update(cam.x, cam.z, this.viewFar);
     this.labels.update(cam);
 
     // Most of the shadowed square goes in front of the car. Moving it by whole texels keeps edges from crawling.
     camera.getWorldDirection(this.look).setY(0);
     if (this.look.lengthSq() > 1e-6) this.look.normalize();
-    const px = focus.x + this.look.x * 65, pz = focus.z + this.look.z * 65, r = this.right, up = this.up, texel = 2 * SHADOW_RADIUS / 2048;
+    const px = focus.x + this.look.x * 65, pz = focus.z + this.look.z * 65, r = this.right, up = this.up, texel = 2 * SHADOW_RADIUS / this.sun.shadow.mapSize.x;
     const a = r.x * px + r.y * focus.y + r.z * pz, b = up.x * px + up.y * focus.y + up.z * pz, d = SUN_DIR.x * px + SUN_DIR.y * focus.y + SUN_DIR.z * pz;
     const sa = Math.round(a / texel) * texel, sb = Math.round(b / texel) * texel, t = this.sun.target.position;
     t.set(r.x * sa + up.x * sb + SUN_DIR.x * d, r.y * sa + up.y * sb + SUN_DIR.y * d, r.z * sa + up.z * sb + SUN_DIR.z * d);

@@ -64,6 +64,7 @@ export class MapWorldSim implements WorldSim {
   private readonly deckGrid: CsrGrid;
   private readonly wallGrid: CsrGrid;
   private readonly wallSeen: Uint32Array;
+  private readonly roofGrid: CsrGrid;
   private wallQuery = 0;
   private readonly segEdge: Uint32Array;
   private readonly segPt: Uint32Array;
@@ -97,6 +98,15 @@ export class MapWorldSim implements WorldSim {
     this.buildWalls();
     this.wallSeen = new Uint32Array(this.walls.length);
     this.wallGrid = hash(WALL_CELL, (grid, add) => this.walls.forEach((w, i) => grid.segment(w.ax, w.az, w.bx, w.bz, c => add(c, i))));
+
+    const { bldXZ: XZ, bldInfo: B } = map;
+    this.roofGrid = hash(WALL_CELL, (grid, add) => {
+      for (let o = 0; o < B.length; o += STRIDE.bld) {
+        let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+        for (let k = B[o] * 2, e = k + B[o + 1] * 2; k < e; k += 2) { x0 = Math.min(x0, XZ[k]); x1 = Math.max(x1, XZ[k]); z0 = Math.min(z0, XZ[k + 1]); z1 = Math.max(z1, XZ[k + 1]); }
+        for (let j = grid.iz(z0); j <= grid.iz(z1); j++) for (let i = grid.ix(x0); i <= grid.ix(x1); i++) add(j * grid.nx + i, o);
+      }
+    });
 
     let segs = 0;
     for (const e of this.graph.edges) segs += e.pts.length / 3 - 1;
@@ -174,10 +184,27 @@ export class MapWorldSim implements WorldSim {
       const s = this.map.surfaceGrid, si = ((x - s.x0) / s.cell) | 0, sj = ((z - s.z0) / s.cell) | 0;
       out.surface = si >= 0 && si < s.nx && sj >= 0 && sj < s.nz ? this.map.surface[sj * s.nx + si] : Surface.Grass;
     }
+    // Only a car well above the street can be over a roof, so everyday driving never pays for this.
+    if (yRef > y + 3.5) {
+      const roof = this.roofAt(x, z, yRef);
+      if (roof > y) { out.y = roof; out.nx = out.nz = 0; out.ny = 1; out.surface = Surface.Parking; return true; }
+    }
     out.y = y; out.nx = nX; out.nz = nZ;
     const n2 = 1 - nX * nX - nZ * nZ;
     out.ny = n2 > 0 ? Math.sqrt(n2) : 0;
     return true;
+  }
+
+  /** Highest flat roof at or below yRef over (x,z), or -Infinity. */
+  private roofAt(x: number, z: number, yRef: number): number {
+    const g = this.roofGrid, c = g.iz(z) * g.nx + g.ix(x), XZ = this.map.bldXZ, B = this.map.bldInfo; let best = -Infinity;
+    for (let q = g.start[c], e = g.start[c + 1]; q < e; q++) {
+      const o = g.items[q], top = B[o + 2] + B[o + 3]; if (top > yRef || top <= best) continue;
+      const v0 = B[o] * 2, v1 = v0 + B[o + 1] * 2; let inside = false;
+      for (let k = v0, p = v1 - 2; k < v1; p = k, k += 2) if ((XZ[k + 1] > z) !== (XZ[p + 1] > z) && x < (XZ[p] - XZ[k]) * (z - XZ[k + 1]) / (XZ[p + 1] - XZ[k + 1]) + XZ[k]) inside = !inside;
+      if (inside) best = top;
+    }
+    return best;
   }
 
   wallsNear(minX: number, minZ: number, maxX: number, maxZ: number, visit: (w: Wall) => void): void {
@@ -271,7 +298,7 @@ export class MapWorldSim implements WorldSim {
       const v0 = B[o], n = B[o + 1], y0 = B[o + 2], y1 = y0 + B[o + 3];
       for (let k = 0; k < n; k++) {
         const a = (v0 + k) * 2, b = (v0 + (k + 1) % n) * 2;
-        walls.push({ ax: XZ[a], az: XZ[a + 1], bx: XZ[b], bz: XZ[b + 1], y0, y1, kind: WallKind.Building });
+        walls.push({ ax: XZ[a], az: XZ[a + 1], bx: XZ[b], bz: XZ[b + 1], y0, y1, kind: WallKind.Building, solid: true });
       }
     }
     for (let o = 0; o < W.length; o += STRIDE.wall)

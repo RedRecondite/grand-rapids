@@ -21,7 +21,7 @@ export class ChaseCamera {
   private trauma = 0; private dip = 0; private dipV = 0; private roll = 0; private t = 0; private orbX = 0; private orbY = 0; private init = false;
   private look = new THREE.Vector3(); private hit: GroundHit = { y: 0, nx: 0, ny: 1, nz: 0, surface: 0 };
   private ray = { ax: 0, az: 0, bx: 0, bz: 0, y: 0, t: 1 };
-  private lastSpeed = 0; private accel = 0;
+  private lift = 0; private lastSpeed = 0; private accel = 0;
 
   /** Cut straight behind the car (after respawns). */
   snap() { this.init = false; }
@@ -88,7 +88,8 @@ export class ChaseCamera {
       const sl = this.slope * 0.75 * (ui.lookBack ? -1 : 1);
       cam.position.set(car.pos.x - fx * dist, this.y + h - sl * dist + this.dip + this.orbY * -1.6, car.pos.z - fz * dist);
       // never below ground or inside the deck the car is under
-      if (world.groundAt(cam.position.x, cam.position.z, car.pos.y + 2.5, this.hit)) cam.position.y = Math.max(cam.position.y, this.hit.y + 0.55);
+      const need = world.groundAt(cam.position.x, cam.position.z, car.pos.y + 2.5, this.hit) ? Math.max(0, this.hit.y + 0.55 - cam.position.y) : 0;
+      this.lift = damp(this.lift, need, need > this.lift ? 14 : 5, dt); cam.position.y += Math.max(this.lift, Math.min(need, 0.3));
       const ahead = 7, ly = yaw + this.side * 0.16 * (ui.lookBack ? 0 : 1);
       this.look.set(car.pos.x - Math.sin(ly) * ahead, lerp(this.y, car.pos.y, 0.35) + T.camPitch + sl * ahead * 0.8 + this.dip * 0.4, car.pos.z - Math.cos(ly) * ahead);
       cam.lookAt(this.look);

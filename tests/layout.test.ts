@@ -73,8 +73,8 @@ describe.skipIf(!existsSync(MAP_FILE))('layout on the real map', () => {
       expect(ev.find(e => e.type === 'jump'), `${r.name} at ${v}`).toMatchObject({ name: r.name });
       sys.billboardsDown.forEach((d, i) => { if (d) smashed.add(i); });
     }
-    // the two that need no ramp: dead ends that run off a drop
-    const drops = [{ x: 324, y: 228, z: -1069, yaw: 1.591 }, { x: 65, y: 190, z: 1263, yaw: 1.653 }];
+    // the one that needs no ramp: a dead end that runs off a drop
+    const drops = [{ x: 324, y: 228, z: -1069, yaw: 1.591 }];
     for (const d of drops) for (const v of [45, 55]) {
       const o = driveOff(sw, d.x, d.y, d.z, d.yaw, v); expect(o.hit).toBe(''); expect(o.land).not.toBeNull(); expect(o.land).not.toBe(Surface.Water);
       billboards.forEach((b, i) => { const y = heightAtBoard(sw, b, o.pts); if (y !== null && y + 1.25 > b.bottom && y < b.bottom + b.height) smashed.add(i); });

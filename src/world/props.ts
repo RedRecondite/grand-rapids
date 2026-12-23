@@ -47,7 +47,7 @@ export function buildProps(tiles: Tiles, map: MapFile, mats: Materials, clear: R
     const by = new Map<number, number[]>();
     for (let o = 0; o < data.length; o += STRIDE.prop) { if (name === 'lamps' && clear.some(b => onBridge(b, data[o], data[o + 2]))) continue; const t = tiles.index(data[o], data[o + 2]); const l = by.get(t); if (l) l.push(o); else by.set(t, [o]); }
     by.forEach((list, t) => {
-      const mesh = new THREE.InstancedMesh(geo, mats.structure, list.length);
+      const mesh = new THREE.InstancedMesh(geo, mats.prop, list.length); mesh.customDepthMaterial = mats.propDepth;
       list.forEach((o, i) => { place(o); mesh.setMatrixAt(i, m4.compose(p, q, s)); });
       mesh.castShadow = mesh.receiveShadow = true; mesh.name = name;
       mesh.computeBoundingSphere();

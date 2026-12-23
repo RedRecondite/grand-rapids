@@ -26,6 +26,7 @@ export enum WallKind { Building = 0, Barrier = 1, Boundary = 2, Ramp = 3 }
 export interface Wall {
   ax: number; az: number; bx: number; bz: number; y0: number; y1: number; kind: WallKind;
   /** which ends stand free, not continued by another wall: 1 = a, 2 = b */ ends?: number;
+  /** part of a closed building outline, counter-clockwise from above: the left side of a→b is indoors */ solid?: boolean;
 }
 
 export type RoadClass = 'motorway' | 'ramp' | 'primary' | 'secondary' | 'tertiary' | 'residential' | 'service';

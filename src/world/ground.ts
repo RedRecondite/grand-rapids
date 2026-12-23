@@ -33,11 +33,17 @@ export function buildTerrain(tiles: Tiles, sim: MapWorldSim, mats: Materials, t:
     buf.paint(LANDCOVER[L[k]] ?? LANDCOVER[0], G.Terrain);
     buf.vert(g.x0 + i * g.cell, g.yBase + H[k] * 0.01, g.z0 + j * g.cell, nx, Math.sqrt(1 - nx * nx - nz * nz), nz);
   }
-  for (let j = 0; j < j1 - j0; j++) for (let i = 0; i < w - 1; i++) {
-    const a = j * w + i;
-    buf.tri(a, a + w, a + w + 1); buf.tri(a, a + w + 1, a + 1);
-  }
-  add(tiles, t, buf, mats.terrain, 1, 'terrain');
+  // Three grids over the same corners: every cell, every 2nd, every 4th. From 500 m on a 6 m cell is a pixel high.
+  const h = j1 - j0 + 1, from = [0, 0, 0, 0];
+  [1, 2, 4].forEach((s, n) => {
+    for (let j = 0; j < h - 1; j += s) for (let i = 0; i < w - 1; i += s) {
+      const i2 = Math.min(i + s, w - 1), j2 = Math.min(j + s, h - 1), a = j * w + i, b = j2 * w + i, c = j2 * w + i2, d = j * w + i2;
+      buf.tri(a, b, c); buf.tri(a, c, d);
+    }
+    from[n + 1] = buf.ni;
+  });
+  const m = add(tiles, t, buf, mats.terrain, 1, 'terrain');
+  tiles.at(t).onDistance.push(d => { const n = d < 500 ? 0 : d < 1100 ? 1 : 2; m.geometry.setDrawRange(from[n], from[n + 1] - from[n]); });
 }
 
 /** A deck this close above the road it joins hides that road's markings; they are lifted onto it. */

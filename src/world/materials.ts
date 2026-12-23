@@ -201,13 +201,16 @@ const ground = (offset: number, depthWrite: boolean) => patch(new THREE.MeshLamb
  * Coplanar layers never fight: drapes leave no depth behind, so each one is only ever compared with the terrain
  * it lies on, and among themselves the index order decides. Decks beat drapes where a bridge meets the ground.
  */
+const structure = () => Object.assign(patch(new THREE.MeshLambertMaterial({ shadowSide: THREE.FrontSide }), 'gr-structure', STRUCT_FRAG), { defines: { HAS_BASE: '' } });
 export const makeMaterials = () => ({
   terrain: ground(0, true),
   drape: ground(1, false),
   deck: ground(2, true),
   deckPaint: ground(3, false),
   // Sun-facing sides cast: with three's default (back faces) light leaks in along the foot of every shaded wall.
-  structure: Object.assign(patch(new THREE.MeshLambertMaterial({ shadowSide: THREE.FrontSide }), 'gr-structure', STRUCT_FRAG), { defines: { HAS_BASE: '' } }),
+  structure: structure(),
+  // Instanced things get their own: three re-derives the shader key whenever one material switches between the two kinds.
+  prop: structure(), propDepth: new THREE.MeshDepthMaterial(),
 });
 export type Materials = ReturnType<typeof makeMaterials>;
 
@@ -247,8 +250,8 @@ export function makeNoise(): THREE.DataTexture {
 
 export function makeSky(): THREE.Mesh {
   const mat = new THREE.ShaderMaterial({
-    side: THREE.BackSide, depthWrite: false, depthTest: false, fog: false, toneMapped: false, uniforms,
-    vertexShader: /* glsl */`varying vec3 vDir; void main() { vDir = position; gl_Position = projectionMatrix * vec4(mat3(modelViewMatrix) * position, 1.0); }`,
+    side: THREE.BackSide, depthWrite: false, fog: false, toneMapped: false, uniforms,
+    vertexShader: /* glsl */`varying vec3 vDir; void main() { vDir = position; gl_Position = projectionMatrix * vec4(mat3(modelViewMatrix) * position, 1.0); gl_Position.z = gl_Position.w; }`,
     fragmentShader: /* glsl */`
       varying vec3 vDir; uniform vec3 uSky, uHorizon, uSunDir, uSunCol; uniform sampler2D uNoise; uniform float uTime;
       void main() {
@@ -265,6 +268,6 @@ export function makeSky(): THREE.Mesh {
       }`,
   });
   const sky = new THREE.Mesh(new THREE.SphereGeometry(10, 32, 20), mat);
-  sky.frustumCulled = false; sky.renderOrder = -100; sky.name = 'sky';
+  sky.frustumCulled = false; sky.renderOrder = 10; /* after everything solid, at the far plane: only the open pixels are shaded */ sky.name = 'sky';
   return sky;
 }

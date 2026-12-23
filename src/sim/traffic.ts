@@ -288,6 +288,15 @@ export class TrafficSystem {
     this.activeCount = have;
   }
 
+  /** Empty the stretch of road where the player is about to be put down, on that level only. */
+  clearAround(x: number, y: number, z: number, yaw: number, ahead: number, behind: number) {
+    const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+    for (const c of this.cars) {
+      const dx = c.x - x, dz = c.z - z, along = dx * fx + dz * fz, side = Math.abs(dx * fz - dz * fx);
+      if (c.active && along < ahead && along > -behind && side < 9 && Math.abs(c.y - y) < 4) c.active = false;
+    }
+  }
+
   step(dt: number, player: PlayerCar, emit: Emit) {
     const ps = player.state;
     if (!this.started || hypot(ps.pos.x - this.lastX, ps.pos.z - this.lastZ) > 80) this.reset(player); // first step, or a teleport
