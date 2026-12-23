@@ -35,14 +35,15 @@ async function boot() {
   const screens = new Screens(uiRoot, {
     onResume: () => { paused = false; audio.unlock(); },
     onStartRace: () => { paused = false; audio.unlock(); startRace(); },
-    onCancelRace: () => { race.cancel(); paused = false; },
+    onCancelRace: () => { showFinishIn = -1; race.cancel(); paused = false; },
     onReset: () => { paused = false; respawn(false); },
-    onPreset: id => { applyPreset(id); panel.refresh?.(); },
+    onPreset: id => { applyPreset(id); panel.refresh(); },
   });
   screens.loading(0, 'Starting');
 
   const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', stencil: false });
   app.appendChild(renderer.domElement);
+  renderer.shadowMap.enabled = true;
   const { sim: base, view: worldView, landmarks } = await loadWorld((f, label) => screens.loading(f, label));
 
   const found = store<string | null>('gr.stunts', null);
@@ -51,12 +52,13 @@ async function boot() {
   const stunts = new StuntSystem(STUNTS, world);
   const car = new Vehicle(world), boost = new BoostSystem(), traffic = new TrafficSystem(world, 7), race = new RaceSystem(world, RACE);
   const input = new GameInput(renderer.domElement), audio = new GameAudio();
-  const panel = new TuningPanel(uiRoot) as TuningPanel & { refresh?(): void };
+  const panel = new TuningPanel(uiRoot);
   const hud = new Hud(uiRoot, world, landmarks, STUNTS);
 
   const scene = new THREE.Scene(), chase = new ChaseCamera(), post = new Post(renderer);
   const carView = new CarView(), fx = new Fx(), trafficView = new TrafficView(), stuntsView = new StuntsView(STUNTS);
   worldView.attach(scene);
+  hud.stunts = stunts;
   scene.add(worldView.group, carView.group, fx.group, trafficView.group, stuntsView.group);
 
   // ── state ──
@@ -71,10 +73,10 @@ async function boot() {
   car.teleport(SPAWN.x, SPAWN.y, SPAWN.z, SPAWN.yaw); traffic.reset(car); remember();
 
   function remember() { const s = car.state; Object.assign(prevPos, s.pos); Object.assign(prevQuat, s.quat); prevYaw = s.yaw; }
-  function startRace() { race.start(car); traffic.reset(car); chase.snap(); remember(); }
+  function startRace() { showFinishIn = -1; race.start(car); stunts.reset(); traffic.reset(car); chase.snap(); remember(); }
   /** Back onto the road near the last good spot, pointing along it, already rolling. */
   function respawn(rolling = true) {
-    const s = car.state, from = s.surface === Surface.Water || wet > 0 || s.pos.y < -80 ? safe : { x: s.pos.x, y: s.pos.y, z: s.pos.z, yaw: s.yaw };
+    const s = car.state, from = s.surface === Surface.Water || wet > 0 ? safe : { x: s.pos.x, y: s.pos.y, z: s.pos.z, yaw: s.yaw };
     const r = world.nearestRoad(from.x, from.y + 0.5, from.z, 400, e => e.cls !== 'service') ?? world.nearestRoad(safe.x, safe.y, safe.z, 800);
     if (r) {
       const e = world.graph.edges[r.edge], along = Math.abs(wrapAngle(r.yaw - from.yaw)) < Math.PI / 2 || e.oneway ? r.yaw : r.yaw + Math.PI;
@@ -123,12 +125,12 @@ async function boot() {
     const menu = screens.open;
     if (menu) screens.handle(ui);
     else {
-      if (ui.start) { paused = true; screens.showPause(); }
+      if (ui.start) { paused = true; screens.showPause(race.state); }
       if (ui.reset) respawn();
       if (ui.toggleTuning) panel.toggle();
     }
     if (ui.mute) audio.setMuted(muted = !muted);
-    if (!menu && ui.confirm && race.state.phase === 'free' && car.state.speed < 6 && Math.hypot(car.state.pos.x - RACE.start.x, car.state.pos.z - RACE.start.z) < 22) startRace();
+    if (!menu && ui.confirm && race.canStart(car)) startRace();
     const frozen = paused || (menu && started && race.state.phase !== 'finished');
     if (menu && !screens.open) { started = true; audio.unlock(); }
 
@@ -145,7 +147,7 @@ async function boot() {
     // ── bookkeeping at frame rate ──
     const s = car.state, b = world.bounds;
     if ((safeTimer -= dt) <= 0 && s.grounded && s.speed > 4 && (s.surface === Surface.Road || s.surface === Surface.Deck)) { safeTimer = 0.5; safe.x = s.pos.x; safe.y = s.pos.y; safe.z = s.pos.z; safe.yaw = s.yaw; }
-    if (wet > 0.55 || s.pos.y < -80 || s.pos.x < b.minX + 2 || s.pos.x > b.maxX - 2 || s.pos.z < b.minZ + 2 || s.pos.z > b.maxZ - 2 || !Number.isFinite(s.pos.x + s.pos.y + s.pos.z)) respawn();
+    if (wet > 0.55 || s.pos.x < b.minX + 2 || s.pos.x > b.maxX - 2 || s.pos.z < b.minZ + 2 || s.pos.z > b.maxZ - 2 || !Number.isFinite(s.pos.x + s.pos.y + s.pos.z)) respawn();
     if ((streetTimer -= dt) <= 0) { streetTimer = 0.15; const r = world.nearestRoad(s.pos.x, s.pos.y, s.pos.z, 16); const name = r ? world.graph.edges[r.edge].name : ''; if (name) street = name; else if (!r) street = ''; }
     for (const e of events) react(e);
     if (showFinishIn > 0 && (showFinishIn -= dt) <= 0) screens.showFinish(race.state);
@@ -161,12 +163,13 @@ async function boot() {
     const camFrame = frozen ? frame : { ...frame, dt };
     chase.update(camFrame, cu, world);
     if (!render) return;
-    carView.update(frame); fx.update(frame, chase.camera); trafficView.update(traffic.cars, frozen ? 0 : acc); stuntsView.update(frame, stunts);
+    carView.update(frame); fx.update(frame, chase.camera); trafficView.update(traffic.cars, acc - STEP); stuntsView.update(frame, stunts);
     worldView.update(chase.camera, shown.pos, dt);
-    hud.update(frame); if (ui.toggleMap && !menu) hud.toggleMap?.();
-    panel.update?.(frame); audio.update(frame);
+    hud.update(frame); if (ui.toggleMap && !menu) hud.toggleMap();
+    panel.update(frame); audio.update(frame);
     flash = damp(flash, 0, 7, dt);
     const fast = smoothstep(30, 92, s.speed);
+    post.trackCar(shown.pos, chase.camera);
     post.render(scene, chase.camera, { blur: clamp(T.blur * (0.5 * fast + 0.5 * chase.boostMix * smoothstep(20, 60, s.speed)), 0, 1.5), boost: chase.boostMix, flash });
   }
 
@@ -176,10 +179,12 @@ async function boot() {
   addEventListener('resize', resize); resize();
   const govern = (real: number) => { if (++seen < 90 || document.hidden || real > 0.25) return; slow = damp(slow, real > 0.0205 ? 1 : 0, 1.2, real); if (slow > 0.6 && scale > 0.65) { scale = Math.max(0.65, scale * 0.85); slow = 0; seen = 0; resize(); } };
 
-  screens.loading(1, 'Ready'); screens.showTitle();
+  screens.loading(1, 'Warming up'); chase.update({ ...frame, dt: 0.016 }, NO_UI, world); worldView.update(chase.camera, shown.pos, 0.016);
+  worldView.prewarm(renderer, scene);
+  screens.showTitle();
   const manual = new URLSearchParams(location.search).has('manual');   // tests drive the clock themselves
   if (!manual) renderer.setAnimationLoop(now => { const real = (now - last) / 1000; last = now; if (real <= 0) return; govern(real); tick(real); });
-  addEventListener('visibilitychange', () => { if (document.hidden && started && !paused && !screens.open) { paused = true; screens.showPause(); } });
+  addEventListener('visibilitychange', () => { if (document.hidden && started && !paused && !screens.open) { paused = true; screens.showPause(race.state); } });
   Object.assign(window, { __game: { car, world, traffic, boost, race, stunts, chase, renderer, scene, tick, respawn, startRace, T, frame, screens, hud, panel, begin: () => { screens.hide(); started = true; paused = false; } } });
 }
 

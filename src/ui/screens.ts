@@ -1,0 +1,131 @@
+/** Full-screen menus: loading, title, pause, finish. Buttons sit in rows; gamepad, keyboard and pointer share one selection. */
+import './ui.css';
+import type { RaceState, UiInput } from '../contracts';
+import { PRESETS, T, defaultTuning, type TuningKey } from '../sim/tuning';
+import { MEDAL, clock, el } from './hud';
+
+export interface ScreenCallbacks { onResume(): void; onStartRace(): void; onCancelRace(): void; onReset(): void; onPreset(id: string): void }
+type Kind = 'loading' | 'title' | 'pause' | 'finish';
+
+const PAD: [string, string][] = [
+  ['Left stick', 'Steer'], ['RT', 'Gas'], ['LT', 'Brake, reverse'], ['LT + steer', 'Drift'], ['A or RB', 'Boost'], ['X or B', 'Handbrake'],
+  ['Right stick', 'Look around'], ['LB', 'Look back'], ['Y', 'Camera'], ['D-pad up', 'Map'], ['Back / View', 'Reset car'], ['Start', 'Pause'],
+];
+const KEYS: [string, string][] = [
+  ['Arrows / WASD', 'Drive'], ['Down + steer', 'Drift'], ['Shift', 'Boost'], ['Space', 'Handbrake'], ['C', 'Camera'], ['Q', 'Look back'],
+  ['M', 'Map'], ['R', 'Reset car'], ['T', 'Tuning panel'], ['N', 'Mute'], ['Esc', 'Pause'],
+];
+
+/** The preset whose values are all in force, or '' after hand tuning. */
+function activePreset(): string {
+  const def = defaultTuning(), keys = Object.keys(def) as TuningKey[];
+  return PRESETS.find(p => keys.every(k => Math.abs(T[k] - (p.values[k] ?? def[k])) < 1e-6))?.id ?? '';
+}
+function controls(parent: HTMLElement) {
+  const box = el('div', 'controls', parent);
+  for (const [title, rows] of [['Gamepad', PAD], ['Keyboard', KEYS]] as const) {
+    const col = el('section', '', box); el('h3', '', col, title); const dl = el('dl', '', col);
+    for (const [k, v] of rows) { el('dt', '', dl, k); el('dd', '', dl, v); }
+  }
+}
+
+export class Screens {
+  private kind: Kind | null = null;
+  private layer: HTMLElement; private bar: HTMLElement | null = null; private status: HTMLElement | null = null;
+  private rows: HTMLButtonElement[][] = []; private row = 0; private col = 0;
+  private openedAt = 0; private pressedAt = 0;
+  /** Best guess when showPause() is called without the race. */
+  private racing = false;
+
+  constructor(private root: HTMLElement, private cb: ScreenCallbacks) {
+    root.classList.add('gr-ui');
+    this.layer = el('div', 'screen', root); this.layer.hidden = true;
+    // Nice to have: without a connection the fallback condensed fonts are used
+    const font = document.createElement('link'); font.rel = 'stylesheet'; font.href = 'https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,500;0,600;0,700;1,700;1,800&display=swap'; document.head.append(font);
+  }
+
+  get open() { return this.kind !== null; }
+  hide() { (document.activeElement as HTMLElement | null)?.blur?.(); this.kind = null; this.layer.hidden = true; this.root.classList.remove('screen-open'); }
+
+  loading(f: number, label: string) {
+    if (this.kind !== 'loading') { const b = this.begin('loading'), box = el('div', 'load', b); this.blades(box); const track = el('div', 'track', box); this.bar = el('i', '', track); this.status = el('p', '', box); }
+    this.bar!.style.transform = `scaleX(${Math.max(0, Math.min(1, f))})`; this.status!.textContent = label;
+  }
+
+  showTitle() {
+    const b = this.begin('title'), left = el('div', 'lead', b); this.blades(left);
+    const menu = el('nav', 'menu', left);
+    this.rows = [[this.button(menu, 'Start driving', () => this.leave(this.cb.onResume), 'primary')], [this.button(menu, 'Race the clock', () => this.race())]];
+    const right = el('div', 'panel', b); el('h2', '', right, 'Controls'); controls(right);
+    this.select(0, 0);
+  }
+
+  showPause(race?: RaceState) {
+    const on = race ? race.phase === 'countdown' || race.phase === 'racing' : this.racing;
+    const b = this.begin('pause'), left = el('div', 'lead', b); el('h1', '', left, 'Paused');
+    const menu = el('nav', 'menu', left);
+    this.rows = [[this.button(menu, 'Resume', () => this.leave(this.cb.onResume), 'primary')], [this.button(menu, on ? 'Restart race' : 'Start race', () => this.race())]];
+    if (on) this.rows.push([this.button(menu, 'Quit race', () => this.quit())]);
+    this.rows.push([this.button(menu, 'Reset car', () => this.leave(this.cb.onReset))]);
+    const right = el('div', 'panel', b); el('h2', '', right, 'Handling');
+    const seg = el('div', 'presets', right), blurb = el('p', 'blurb', right), items: HTMLButtonElement[] = [];
+    const mark = () => { const id = activePreset(); items.forEach((x, i) => { x.classList.toggle('chosen', PRESETS[i].id === id); x.setAttribute('aria-pressed', String(PRESETS[i].id === id)); }); blurb.textContent = PRESETS.find(p => p.id === id)?.blurb ?? 'Your own settings from the tuning panel (T). Picking a preset replaces them'; };
+    PRESETS.forEach(p => { const x = this.button(seg, p.name, () => { this.cb.onPreset(p.id); mark(); }); x.addEventListener('focus', () => { blurb.textContent = p.blurb; }); x.addEventListener('blur', mark); items.push(x); });
+    this.rows.push(items); mark();
+    el('h2', '', right, 'Controls'); controls(right);
+    this.select(0, 0);
+  }
+
+  showFinish(race: RaceState) {
+    this.racing = false;
+    const b = this.begin('finish'), d = race.def, box = el('div', 'result', b); box.dataset.medal = race.medal;
+    el('p', 'from', box, `${d.start.label} to ${d.finish.label}`);
+    el('div', 'medal', box, MEDAL[race.medal]);
+    el('b', 'time', box, clock(race.time, 2));
+    const isBest = race.best !== null && race.time <= race.best + 1e-6;
+    el('p', 'best', box, isBest ? 'New best time' : race.best !== null ? `Best ${clock(race.best, 2)}` : '');
+    const goals = el('dl', 'goals', box);
+    for (const m of ['gold', 'silver', 'bronze'] as const) { const g = el('div', race.time <= d[m] ? 'got' : '', goals); g.dataset.medal = m; el('dt', '', g, MEDAL[m]); el('dd', '', g, clock(d[m], 0)); }
+    const menu = el('nav', 'menu across', box);
+    this.rows = [[this.button(menu, 'Retry', () => this.race(), 'primary'), this.button(menu, 'Free roam', () => this.quit())]];
+    this.select(0, 0);
+  }
+
+  /** Call every frame while open. */
+  handle(ui: UiInput) {
+    if (!this.kind || this.kind === 'loading' || performance.now() - this.openedAt < 150) return;   // the press that opened it must not close it
+    if (ui.up) this.select(this.row - 1, this.col); if (ui.down) this.select(this.row + 1, this.col);
+    if (ui.left) this.select(this.row, this.col - 1); if (ui.right) this.select(this.row, this.col + 1);
+    if (ui.confirm) { this.rows[this.row]?.[this.col]?.click(); return; }
+    if (this.kind === 'pause' && (ui.start || ui.cancel)) this.leave(this.cb.onResume);
+    else if (this.kind === 'title' && ui.start && !ui.cancel) this.leave(this.cb.onResume);
+    else if (this.kind === 'finish' && (ui.start || ui.cancel)) this.quit();
+  }
+
+  private race() { this.racing = true; this.leave(this.cb.onStartRace); }
+  private quit() { this.racing = false; this.leave(this.cb.onCancelRace); }
+  private leave(cb: () => void) { this.hide(); cb.call(this.cb); }
+
+  private begin(kind: Kind): HTMLElement {
+    this.kind = kind; this.openedAt = performance.now(); this.rows = []; this.layer.textContent = ''; this.layer.dataset.kind = kind; this.layer.hidden = false; this.root.classList.add('screen-open');
+    return el('div', 'inner', this.layer);
+  }
+  /** The title, as the pair of street blades you would find on a corner downtown. */
+  private blades(parent: HTMLElement) { const t = el('div', 'blades', parent); el('h1', 'sign', t, 'Grand Rapids'); el('p', 'sign sub', t, 'Driving prototype'); }
+
+  private button(parent: HTMLElement, label: string, act: () => void, cls = '') {
+    const b = el('button', cls, parent, label); b.type = 'button';
+    b.addEventListener('click', () => { const now = performance.now(); if (now - this.pressedAt < 120) return; this.pressedAt = now; act(); });
+    const pick = () => { const r = this.rows.findIndex(x => x.includes(b)); if (r >= 0 && document.activeElement !== b) this.select(r, this.rows[r].indexOf(b)); };
+    b.addEventListener('pointermove', e => { if (e.pointerType === 'mouse') pick(); });
+    b.addEventListener('focus', () => { const r = this.rows.findIndex(x => x.includes(b)); if (r >= 0) { this.row = r; this.col = this.rows[r].indexOf(b); this.paint(); } });
+    return b;
+  }
+  private select(r: number, c: number) {
+    if (!this.rows.length) return;
+    this.row = (r + this.rows.length) % this.rows.length; const row = this.rows[this.row]; this.col = Math.max(0, Math.min(row.length - 1, c));
+    row[this.col].focus({ preventScroll: false }); this.paint();
+  }
+  /** Own highlight class, since :focus is lost whenever the page itself is not focused (embedded, or gamepad only). */
+  private paint() { this.rows.forEach((x, i) => x.forEach((b, j) => b.classList.toggle('sel', i === this.row && j === this.col))); }
+}
