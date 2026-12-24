@@ -6,7 +6,7 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 export default defineConfig({
   base: './',
   plugins: [viteSingleFile()],
-  assetsInclude: ['**/*.bin.gz'],
+  assetsInclude: ['**/*.pack'],
   build: { assetsInlineLimit: 100_000_000, chunkSizeWarningLimit: 30_000, target: 'es2022' },
   test: { include: ['tests/**/*.test.ts'], testTimeout: 60_000 },
 });

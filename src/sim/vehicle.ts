@@ -60,7 +60,8 @@ export class Vehicle implements PlayerCar {
     s.pos.y = this.world.groundAt(x, z, y + 1.5, this.hit) ? this.hit.y : y;
     s.vel.x = -Math.sin(yaw) * speed; s.vel.z = -Math.cos(yaw) * speed; s.vel.y = 0;
     this.pitch = this.roll = this.pitchV = this.rollV = this.leanP = this.leanR = this.leanPV = this.leanRV = 0;
-    this.driftDir = this.beta = this.betaV = 0; this.gripMul = 1; this.deflect = 0; this.accelF = this.accelR = 0;
+    this.driftDir = this.beta = this.betaV = this.driftDist = this.driftIdle = this.bend = this.wt = 0; this.gripMul = 1; this.deflect = this.deflectYaw = 0; this.accelF = this.accelR = 0;
+    this.brakeHeld = this.hbSign = this.onRamp = this.shiftDip = 0; s.rpm = 0.15; for (const w of s.wheels) w.spin = 0;
     s.drifting = false; s.driftTime = 0; s.grounded = true; s.airTime = 0; s.stun = 0; s.boosting = false; this.wasBoost = false;
     this.probe(); this.pitch = Math.atan(this.slopeF); this.roll = Math.atan(this.slopeR);
     this.derive(0);

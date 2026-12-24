@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { CAR, type GameEvent, type PlayerCar } from '../src/contracts';
 import { quatFromYawNormal, quatIdentity, v3 } from '../src/core/math';
 import { TestWorld } from '../src/sim/testWorld';
+import { BigWorld } from './bigWorld';
 import { TrafficSystem } from '../src/sim/traffic';
 import { applyPreset, T } from '../src/sim/tuning';
 
@@ -142,4 +143,32 @@ describe('near misses', () => {
     expect(drivenAt(0, 2.9, 24, { seconds: 1.5 }).events).toHaveLength(0);
     expect(drivenAt(0, 1.6, 60, { seconds: 1.5 }).events.filter(e => e.type === 'nearMiss')).toHaveLength(0);
   });
+});
+
+describe('a whole county', () => {
+  const w = new BigWorld();
+  /** Straight drive from (x,z) along (dx,dz). Counts everybody who comes the other way on the same road, and measures the cost of a step. */
+  function cruise(x: number, z: number, dx: number, dz: number, speed: number, seconds: number, seed = 3) {
+    const t0 = performance.now(), tr = new TrafficSystem(w, seed), made = performance.now() - t0, p = new Fake(); p.applyKicks = false; p.teleport(x, 0, z, Math.atan2(-dx, -dz), speed);
+    const seen = new Map<number, number>(), met = new Set<number>(); let ms = 0, worst = 0, n = 0, soonest = 1e9, steps = 0;
+    for (let i = 0; i < seconds * 120; i++) {
+      p.move(DT); const t1 = performance.now(); tr.step(DT, p, () => {}); const t = performance.now() - t1; if (i > 240) { ms += t; steps++; worst = Math.max(worst, t); }
+      const s = p.state; n += tr.activeCount;
+      for (const c of tr.cars) {
+        if (!c.active) continue;
+        const ahead = (c.x - s.pos.x) * dx + (c.z - s.pos.z) * dz, side = Math.abs((c.x - s.pos.x) * dz - (c.z - s.pos.z) * dx), against = c.fx * dx + c.fz * dz < -0.8;
+        if (side > 10 || !against) continue;
+        if (!seen.has(c.id)) { seen.set(c.id, ahead); if (i > 240 && ahead > 0 && c.fade < 0.2) soonest = Math.min(soonest, ahead / (speed + c.speed)); }
+        if (Math.abs(ahead) < 5) met.add(c.id);
+      }
+    }
+    return { made, ms: ms / steps, worst, cars: n / seconds / 120, every: seconds / Math.max(1, met.size), soonest };
+  }
+  // This grid is emptier than the real country, where it was 12 to 27 s at 25 m/s, by kind of road.
+  for (const [name, x, z, dx, dz, speed, lo, hi, seconds] of [['gravel road', -8000 - 1600, -34000, 0, 1, 25, 15, 45, 600], ['gravel road, flat out', -8000 - 1600, -34000, 0, 1, 60, 5, 45, 180], ['country road', -12800, -34000, 0, 1, 25, 12, 35, 600], ['country road beside a freeway', 0, -34000, 0, 1, 25, 12, 40, 600], ['country road, flat out', -12800, -34000, 0, 1, 80, 4, 30, 180], ['town', -440, 9000, 0, -1, 60, 0.3, 6, 60]] as const)
+    it(`${name}: people come the other way, not too often, and a step stays cheap`, () => {
+      const r = cruise(x, z, dx, dz, speed, seconds);
+      console.log(`${name}: ${r.cars.toFixed(0)} cars, one oncoming every ${r.every.toFixed(1)} s, first seen ${r.soonest.toFixed(1)} s ahead, step ${r.ms.toFixed(3)} ms (worst ${r.worst.toFixed(1)}), built in ${r.made.toFixed(0)} ms`);
+      expect(r.every).toBeGreaterThan(lo); expect(r.every).toBeLessThan(hi); expect(r.soonest).toBeGreaterThan(1.8); expect(r.ms).toBeLessThan(0.5);
+    });
 });

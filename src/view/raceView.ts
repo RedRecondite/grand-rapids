@@ -17,38 +17,46 @@ function chequers(): THREE.CanvasTexture {
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
 }
 
+const column = (r: number) => { const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 160, 24, 1, true).translate(0, 80, 0), beamMat()); m.renderOrder = 20; return m; };
+
 export class RaceView {
   readonly group = new THREE.Group();
-  private start = new THREE.Group(); private finish = new THREE.Group();
-  private startBeam: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>; private finishBeam: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+  private starts: { def: RaceDef; at: THREE.Group; beam: ReturnType<typeof column> }[];
+  private finish = new THREE.Group(); private finishBeam = column(4); private posts: THREE.Mesh[] = []; private panels: THREE.Mesh[] = [];
+  private pin = column(4); private hit: GroundHit = { y: 0, nx: 0, ny: 1, nz: 0, surface: Surface.Road };
+  /** seconds until the marks are set on the ground again, which may only have been loaded since */ private wait = 0;
 
-  constructor(private def: RaceDef, world: WorldSim) {
-    const hit: GroundHit = { y: 0, nx: 0, ny: 1, nz: 0, surface: Surface.Road };
-    const ground = (x: number, y: number, z: number) => (world.groundAt(x, z, y + 1.5, hit) ? hit.y : y);
-    const column = (r: number) => { const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 160, 24, 1, true).translate(0, 80, 0), beamMat()); m.renderOrder = 20; return m; };
-    this.startBeam = column(3); this.finishBeam = column(4);
-    const ring = new THREE.Mesh(new THREE.RingGeometry(6.2, 7, 48).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: PAL.race, transparent: true, opacity: 0.9, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 }));
-    ring.position.y = 0.12; ring.renderOrder = 19;
-    const { start: s, finish: f } = def;
-    this.start.position.set(s.x, ground(s.x, s.y, s.z), s.z); this.start.add(this.startBeam, ring);
+  constructor(races: readonly RaceDef[], private world: WorldSim) {
+    const disc = new THREE.RingGeometry(6.2, 7, 48).rotateX(-Math.PI / 2), paint = new THREE.MeshBasicMaterial({ color: PAL.race, transparent: true, opacity: 0.9, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 });
+    this.starts = races.map(def => {
+      const at = new THREE.Group(), beam = column(3), ring = new THREE.Mesh(disc, paint); ring.position.y = 0.12; ring.renderOrder = 19;
+      at.position.set(def.start.x, def.start.y, def.start.z); at.add(beam, ring); return { def, at, beam };
+    });
+    const steel = new THREE.MeshLambertMaterial({ color: 0x2a3036 }), post = new THREE.BoxGeometry(0.5, 8.4, 0.5).translate(0, 3.6, 0), panel = new THREE.PlaneGeometry(1, 1 / 8), chequer = new THREE.MeshBasicMaterial({ map: chequers() });
+    for (let i = 0; i < 2; i++) {
+      const p = new THREE.Mesh(post, steel), b = new THREE.Mesh(panel, chequer); p.castShadow = true; this.posts.push(p);
+      // one face per side, so that the lettering reads right from both directions
+      b.position.z = i ? -0.06 : 0.06; b.rotation.y = i * Math.PI; this.panels.push(b);
+    }
+    this.finish.add(...this.posts, ...this.panels, this.finishBeam);
+    this.group.add(this.finish, this.pin, ...this.starts.map(s => s.at)); this.stand(races[0]);
+  }
 
-    // the arch stands across the road the finish lies on
-    const r = world.nearestRoad(f.x, f.y, f.z, 40), yaw = r?.yaw ?? 0, w = Math.max(r ? world.graph.edges[r.edge].width + 2 : 16, 12);
-    const x = r?.x ?? f.x, z = r?.z ?? f.z;
-    this.finish.position.set(x, ground(x, f.y, z), z); this.finish.rotation.y = yaw;
-    const steel = new THREE.MeshLambertMaterial({ color: 0x2a3036 }), post = new THREE.BoxGeometry(0.5, 8.4, 0.5).translate(0, 3.6, 0), panel = new THREE.PlaneGeometry(w, w / 8), tex = chequers();
-    for (const side of [-1, 1]) { const p = new THREE.Mesh(post, steel); p.position.x = side * (w / 2 + 0.3); p.castShadow = true; this.finish.add(p); }
-    // one face per side, so that the lettering reads right from both directions
-    for (const turn of [0, Math.PI]) { const p = new THREE.Mesh(panel, new THREE.MeshBasicMaterial({ map: tex })); p.position.set(0, 6.6 + w / 16, turn ? -0.06 : 0.06); p.rotation.y = turn; this.finish.add(p); }
-    this.finish.add(this.finishBeam);
-    this.group.add(this.start, this.finish);
+  private ground(x: number, y: number, z: number) { return this.world.groundAt(x, z, y + 1.5, this.hit) ? this.hit.y : y; }
+  /** The arch stands across the road the finish lies on. */
+  private stand(def: RaceDef) {
+    const f = def.finish, r = this.world.nearestRoad(f.x, f.y, f.z, 40), w = Math.max(r ? this.world.graph.edges[r.edge].width + 2 : 16, 12), x = r?.x ?? f.x, z = r?.z ?? f.z;
+    this.finish.position.set(x, this.ground(x, r?.y ?? f.y, z), z); this.finish.rotation.y = r?.yaw ?? 0;
+    this.posts.forEach((p, i) => { p.position.x = (i ? 1 : -1) * (w / 2 + 0.3); }); for (const b of this.panels) { b.scale.setScalar(w); b.position.y = 6.6 + w / 16; }
   }
 
   update(frame: Frame) {
-    const p = frame.race.phase, { start, finish } = this.def, c = frame.car.pos;
-    this.start.visible = p === 'free'; this.finish.visible = p !== 'free';
+    const { phase, def, dest } = frame.race, free = phase === 'free', c = frame.car.pos;
+    if ((this.wait -= frame.dt) <= 0) { this.wait = 1; if (!free) this.stand(def); for (const s of this.starts) s.at.position.y = this.ground(s.def.start.x, s.def.start.y, s.def.start.z); if (dest) this.pin.position.y = this.ground(dest.x, dest.y, dest.z); }
     // the column steps aside once you are there, so it never hides the road
-    const near = (x: number, z: number) => Math.min(1, Math.max(0, (Math.hypot(c.x - x, c.z - z) - 18) / 60)) * (0.85 + 0.15 * Math.sin(frame.time * 3));
-    this.startBeam.material.uniforms.fade.value = near(start.x, start.z); this.finishBeam.material.uniforms.fade.value = near(finish.x, finish.z);
+    const fade = (x: number, z: number) => Math.min(1, Math.max(0, (Math.hypot(c.x - x, c.z - z) - 18) / 60)) * (0.85 + 0.15 * Math.sin(frame.time * 3));
+    this.finish.visible = !free; this.finishBeam.material.uniforms.fade.value = fade(def.finish.x, def.finish.z);
+    for (const s of this.starts) { s.at.visible = free; s.beam.material.uniforms.fade.value = fade(s.def.start.x, s.def.start.z); }
+    this.pin.visible = !!dest; if (dest) { if (this.pin.position.x !== dest.x || this.pin.position.z !== dest.z) this.pin.position.set(dest.x, dest.y, dest.z); this.pin.material.uniforms.fade.value = fade(dest.x, dest.z); }
   }
 }

@@ -4,6 +4,7 @@
  * Placement: RampDef x,z = middle of the LOW end (the foot); the ramp extends `length` metres along `yaw`.
  * GateDef / BillboardDef x,z = middle of the panel; it spans `width` across `yaw` and works from both sides.
  * `y` only has to be within ~1.5 m of the right surface (it picks street or deck); everything snaps to the ground.
+ * The ground is streamed, so each piece is settled on it, and starts to exist, once the ground around it is there.
  */
 import {
   CAR, Surface, WallKind,
@@ -49,6 +50,7 @@ export class Ramp {
   readonly fx: number; readonly fz: number; readonly rx: number; readonly rz: number;
   readonly minX: number; readonly maxX: number; readonly minZ: number; readonly maxZ: number;
   readonly walls: Wall[] = [];
+  /** stands on the ground; before that nothing can touch it */ ready = false;
   /** ground height under the centreline, one sample per metre */
   private readonly line: Float64Array;
   private readonly hit: GroundHit = { y: 0, nx: 0, ny: 1, nz: 0, surface: Surface.Road };
@@ -59,14 +61,20 @@ export class Ramp {
     this.minX = Math.min(def.x, ex) - wx; this.maxX = Math.max(def.x, ex) + wx;
     this.minZ = Math.min(def.z, ez) - wz; this.maxZ = Math.max(def.z, ez) + wz;
 
-    const n = Math.ceil(def.length) + 1; this.line = new Float64Array(n);
-    let y = def.y;
-    for (let i = 0; i < n; i++) {
+    this.line = new Float64Array(Math.ceil(def.length) + 1).fill(def.y);
+    this.settle();
+  }
+  /** Take the ground heights, if they are there by now. */
+  settle(): boolean {
+    const { def, base, line } = this;
+    if (this.ready || !base.loaded(def.x, def.z, def.length + def.width)) return this.ready;
+    for (let i = 0, y = def.y; i < line.length; i++) {
       const s = Math.min(i, def.length);
       if (base.groundAt(def.x + this.fx * s, def.z + this.fz * s, y + FOOT_REF, this.hit)) y = this.hit.y;
-      this.line[i] = y;
+      line[i] = y;
     }
     this.buildWalls();
+    return this.ready = true;
   }
 
   /** metres along the ramp from its foot */
@@ -126,37 +134,31 @@ export class Ramp {
 // ───────────────────────────── World with ramps ─────────────────────────────
 
 const CELL = 32;
+const cellKey = (i: number, j: number) => i * 65536 + j;
 
 export class StuntWorld implements WorldSim {
   readonly ramps: Ramp[];
-  private readonly nx: number; private readonly nz: number;
-  /** ramps per 32 m cell, null almost everywhere */
-  private readonly cells: (Ramp[] | null)[];
+  /** ramps by 32 m cell, only for the cells that have any */
+  private readonly cells = new Map<number, Ramp[]>();
   private readonly tmp: GroundHit = { y: 0, nx: 0, ny: 1, nz: 0, surface: Surface.Road };
 
   constructor(readonly base: WorldSim, readonly layout: StuntLayout) {
-    const b = base.bounds;
-    this.nx = Math.max(1, Math.ceil((b.maxX - b.minX) / CELL)); this.nz = Math.max(1, Math.ceil((b.maxZ - b.minZ) / CELL));
-    this.cells = new Array(this.nx * this.nz).fill(null);
     this.ramps = layout.ramps.map((d, i) => new Ramp(d, i, base));
-    for (const r of this.ramps) {
-      const i0 = Math.max(0, Math.floor((r.minX - b.minX) / CELL)), i1 = Math.min(this.nx - 1, Math.floor((r.maxX - b.minX) / CELL));
-      const j0 = Math.max(0, Math.floor((r.minZ - b.minZ) / CELL)), j1 = Math.min(this.nz - 1, Math.floor((r.maxZ - b.minZ) / CELL));
-      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) (this.cells[j * this.nx + i] ??= []).push(r);
+    for (const r of this.ramps) for (let x = Math.floor(r.minX / CELL); x <= Math.floor(r.maxX / CELL); x++) for (let z = Math.floor(r.minZ / CELL); z <= Math.floor(r.maxZ / CELL); z++) {
+      const k = cellKey(x, z), c = this.cells.get(k); if (c) c.push(r); else this.cells.set(k, [r]);
     }
   }
   get bounds() { return this.base.bounds; }
   get graph(): RoadGraph { return this.base.graph; }
+  edgeDistance(x: number, z: number): number { return this.base.edgeDistance(x, z); }
+  loaded(x: number, z: number, radius: number): boolean { return this.base.loaded(x, z, radius); }
 
-  private cell(x: number, z: number): Ramp[] | null {
-    const b = this.base.bounds, i = Math.floor((x - b.minX) / CELL), j = Math.floor((z - b.minZ) / CELL);
-    return i < 0 || j < 0 || i >= this.nx || j >= this.nz ? null : this.cells[j * this.nx + i];
-  }
+  private cell(x: number, z: number) { return this.cells.get(cellKey(Math.floor(x / CELL), Math.floor(z / CELL))); }
   groundAt(x: number, z: number, yRef: number, out: GroundHit): boolean {
     let ok = this.base.groundAt(x, z, yRef, out);
     const near = this.cell(x, z);
     if (near) for (const r of near) {
-      if (!r.contains(x, z)) continue;
+      if (!r.ready || !r.contains(x, z)) continue;
       const t = this.tmp, y = r.surface(x, z, t);
       if (y > yRef || (ok && y <= out.y)) continue;
       out.y = y; out.nx = t.nx; out.ny = t.ny; out.nz = t.nz; out.surface = t.surface; ok = true;
@@ -166,7 +168,7 @@ export class StuntWorld implements WorldSim {
   wallsNear(minX: number, minZ: number, maxX: number, maxZ: number, visit: (w: Wall) => void): void {
     this.base.wallsNear(minX, minZ, maxX, maxZ, visit);
     for (const r of this.ramps) {
-      if (r.minX > maxX || r.maxX < minX || r.minZ > maxZ || r.maxZ < minZ) continue;
+      if (!r.ready || r.minX > maxX || r.maxX < minX || r.minZ > maxZ || r.maxZ < minZ) continue;
       // One-sided: whatever is standing on the ramp passes its own walls, so creeping off the lip never snags.
       if (r.shelters((minX + maxX) / 2, (minZ + maxZ) / 2)) continue;
       for (const w of r.walls) if (Math.max(w.ax, w.bx) >= minX && Math.min(w.ax, w.bx) <= maxX && Math.max(w.az, w.bz) >= minZ && Math.min(w.az, w.bz) <= maxZ) visit(w);
@@ -178,7 +180,7 @@ export class StuntWorld implements WorldSim {
   /** The ramp a car at this position is standing on, or null. */
   rampUnder(x: number, y: number, z: number): Ramp | null {
     const near = this.cell(x, z);
-    if (near) for (const r of near) if (r.contains(x, z) && Math.abs(r.surface(x, z, this.tmp) - y) < 0.7) return r;
+    if (near) for (const r of near) if (r.ready && r.contains(x, z) && Math.abs(r.surface(x, z, this.tmp) - y) < 0.7) return r;
     return null;
   }
 }
@@ -209,11 +211,14 @@ export class StuntSystem {
   readonly billboardsDown: boolean[];
   /** ground height under each gate / billboard, for the view */
   readonly gateY: number[]; readonly billboardY: number[];
+  /** goes up whenever a ramp, gate or billboard has been settled on ground that arrived */ settled = 0;
   readonly world: StuntWorld;
   private readonly gates: Panel[]; private readonly boards: Panel[];
   private readonly foundGates = new Set<string>(); private readonly foundBoards = new Set<string>();
   private readonly bests = new Map<string, number>();
   private loadedFrom: StuntStorage | null = null;
+  /** gates and billboards whose ground is not there yet, and the time until the next look */
+  private waiting: { panel: Panel; def: GateDef | BillboardDef; y: number[]; i: number; bottom: number; top: number }[]; private nextLook = 0;
 
   private hasPrev = false; private px = 0; private py = 0; private pz = 0;
   private wasGrounded = true; private air = 0;
@@ -223,15 +228,25 @@ export class StuntSystem {
 
   constructor(readonly layout: StuntLayout, world: WorldSim) {
     this.world = world instanceof StuntWorld ? world : new StuntWorld(world, layout);
-    const hit: GroundHit = { y: 0, nx: 0, ny: 1, nz: 0, surface: Surface.Road };
-    const ground = (d: { x: number; y: number; z: number }) => this.world.base.groundAt(d.x, d.z, d.y + FOOT_REF, hit) ? hit.y : d.y;
-    this.gateY = layout.gates.map(ground); this.billboardY = layout.billboards.map(ground);
-    const panel = (d: GateDef | BillboardDef, y0: number, y1: number): Panel =>
-      ({ x: d.x, z: d.z, fx: -Math.sin(d.yaw), fz: -Math.cos(d.yaw), half: d.width / 2, y0, y1, key: placeKey(d) });
-    this.gates = layout.gates.map((d, i) => panel(d, this.gateY[i] - 1, this.gateY[i] + GATE_HEIGHT));
-    this.boards = layout.billboards.map((d, i) => panel(d, this.billboardY[i] + d.bottom - BOARD_SLACK, this.billboardY[i] + d.bottom + d.height + BOARD_SLACK));
+    this.gateY = layout.gates.map(d => d.y); this.billboardY = layout.billboards.map(d => d.y);
+    const panel = (d: GateDef | BillboardDef): Panel => ({ x: d.x, z: d.z, fx: -Math.sin(d.yaw), fz: -Math.cos(d.yaw), half: d.width / 2, y0: Infinity, y1: -Infinity, key: placeKey(d) });
+    this.gates = layout.gates.map(panel); this.boards = layout.billboards.map(panel);
+    this.waiting = [...this.gates.map((p, i) => ({ panel: p, def: layout.gates[i], y: this.gateY, i, bottom: -1, top: GATE_HEIGHT })),
+      ...this.boards.map((p, i) => { const def = layout.billboards[i]; return { panel: p, def, y: this.billboardY, i, bottom: def.bottom - BOARD_SLACK, top: def.bottom + def.height + BOARD_SLACK }; })];
+    this.settle();
     this.gatesDown = this.gates.map(() => false); this.billboardsDown = this.boards.map(() => false);
     this.load();
+  }
+
+  /** Puts whatever stands on newly loaded ground down on it. */
+  private settle() {
+    const base = this.world.base, hit: GroundHit = { y: 0, nx: 0, ny: 1, nz: 0, surface: Surface.Road };
+    for (const r of this.world.ramps) if (!r.ready && r.settle()) this.settled++;
+    this.waiting = this.waiting.filter(w => {
+      const { def, panel } = w; if (!base.loaded(def.x, def.z, def.width)) return true;
+      const y = w.y[w.i] = base.groundAt(def.x, def.z, def.y + FOOT_REF, hit) ? hit.y : def.y;
+      panel.y0 = y + w.bottom; panel.y1 = y + w.top; this.settled++; return false;
+    });
   }
 
   get gatesFound() { return this.foundGates.size; }
@@ -246,6 +261,7 @@ export class StuntSystem {
   /** Call once per sim step, after the vehicle has moved. */
   step(dt: number, player: PlayerCar, emit: Emit) {
     if (this.loadedFrom !== storage) this.load();
+    if ((this.nextLook -= dt) <= 0) { this.nextLook = 0.25; this.settle(); }
     const s = player.state, p = s.pos;
     // A respawn must not sweep through everything between the two places, nor count as a jump.
     if (this.hasPrev && Math.hypot(p.x - this.px, p.y - this.py, p.z - this.pz) > s.speed * dt * 2 + 2) this.forgetMotion();

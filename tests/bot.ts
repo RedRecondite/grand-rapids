@@ -28,7 +28,7 @@ export function drive(world: WorldSim, path: number[], speed: number, latAcc = 2
   for (let i = n - 2; i >= 0; i--) lim[i] = Math.min(lim[i], Math.sqrt(lim[i + 1] ** 2 + 2 * 20 * (cum[i + 1] - cum[i])));
   const p0 = at(0), p1 = at(6); car.teleport(p0[0], p0[1], p0[2], Math.atan2(-(p1[0] - p0[0]), -(p1[2] - p0[2])), Math.min(lim[0], speed));
   let d = 0, still = 0; const L = cum[n - 1];
-  for (let k = 0; k < 120 * 240; k++) {
+  for (let k = 0; k < 120 * Math.max(240, L / speed * 2.5); k++) {
     for (let j = 0; j < 4; j++) { const a = at(d), b = at(d + 1); const dx = b[0] - a[0], dz = b[2] - a[2]; d = clamp(d + clamp((s.pos.x - a[0]) * dx + (s.pos.z - a[2]) * dz, -1, 3), 0, L); }
     if (d >= L - 3) { t.done = true; break; }
     const c = at(d), look = at(Math.min(L, d + clamp(s.speed * 0.32, 6, 30))), want = Math.atan2(-(look[0] - s.pos.x), -(look[2] - s.pos.z));

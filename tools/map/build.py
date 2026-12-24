@@ -1,227 +1,194 @@
 #!/usr/bin/env python3
-"""Build assets/map.bin.gz from tools/map/raw (see fetch.py). Format: docs/MAP_FORMAT.md.
+"""Build the map: public/map/*.bin.gz (the whole county in tiles) and assets/city.pack (the part inside the page). Format: docs/MAP_FORMAT.md.
 
-  python3 tools/map/build.py [--width-scale 1.5] [--out assets/map.bin.gz] [--debug DIR]
-  python3 tools/map/verify.py [assets/map.bin.gz]      numeric checks, exits 1 on failure
-  python3 tools/map/render.py OUTDIR [assets/map.bin.gz]   top-down pictures and bridge profiles
+  python3 tools/map/build.py [--tiles i0,j0,ni,nj] [--jobs 8] [--out public/map] [--pack assets/city.pack] [--fresh]
+
+Needs raw/cache (fetch.py, extract.py, then county.py; survey/controls_lidar.py for signs on residential streets). Without --tiles every tile of the lattice is built. A build that was interrupted goes on where it stopped, as long as
+neither the programs nor the data changed (--fresh starts over); tiles of another build are never mixed in.
+The whole county, 1290 tiles, takes 34 minutes with 4 processes (ground 6, tiles 28; about 2 GB each) on a machine that is busy with other work as well; a single tile
+costs the ground of the blocks around it and then its whole block: 1 to 5 minutes.
+
+Two passes over blocks of 4 x 4 tiles, one block per process:
+  1  the ground of the whole county, into raw/cache/tiles/ground.npy. After this pass every block sees the same heights.
+  2  everything on it, and the tile files.
+Then the world file, with the list of tiles, and the pack.
 
 Stages and where to change things
-  common.py    projection, bounds, OSM and elevation readers
-  network.py   which ways are drivable, widths per class, curve smoothing, foot bridges opened as shortcuts
-  heights.py   who passes over whom, local width limits, the height solve (PROFILE = grade and curvature limits)
-  decks.py     which slices are bridge deck, sheets that never overlap themselves, height blending
+  common.py    projection, lattice, OSM, elevation and land cover readers
+  county.py    the road network: network.py (plan), heights.py (height solve), decks.py (what is a bridge)
+  terrain.py   ground that meets the roads exactly and stays below the decks, water levels
   bridges.py   deck meshes, barriers, piers, abutment walls
-  terrain.py   ground that meets the roads exactly and stays below the decks
-  corridor.py  2D road shapes and corner rounding       drape.py  cutting them along the terrain triangles
-  dress.py     paint, medians, buildings, trees, lamps, signals, landmarks
-Needs numpy, scipy, shapely 2, mapbox_earcut, pillow.
+  corridor.py  2D road shapes, polygons by chunk        drape.py  cutting them along the terrain triangles
+  ground.py    which surface lies where, sidewalks, landcover
+  buildings.py houses with their roofs, off the roads   survey/houses.py  where they are and how high, from LiDAR
+  dress.py     paint, medians, landmarks                props.py  lamps, signals, simple bodies
+  trees.py     trees, most of them measured (survey/crowns.py), and the floor of the woods
+  detail/      neighbourhoods measured from aerial photos and LiDAR (detail.py)
+  cut.py       cutting a block into tiles               pack.py   the file format
+Checks: verify.py. Pictures: render.py. Needs numpy, scipy, shapely 2, mapbox_earcut, pillow.
 """
 import os
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-import argparse, gzip, struct
+import argparse, base64, gc, gzip, hashlib, multiprocessing, resource, traceback
 import numpy as np, shapely
-from PIL import Image, ImageDraw
+from scipy.ndimage import gaussian_filter
 from common import *
-from network import *
-import heights, decks as dk, terrain as tr, corridor as co, drape as dr, bridges as bg, dress as ds
+import bridges as bg, buildings as bd, county, controls, cut, dress as ds, drape as dr, ground as gd, pack, props as pr, terrain as tr, trees
+from corridor import Chunks
 
-LAYERS = ["water", "parking", "path", "sidewalk", "road", "highway", "white", "yellow"]
-
-
-def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--width-scale", type=float, default=1.5); ap.add_argument("--out", default=str(HERE.parent.parent / "assets/map.bin.gz")); ap.add_argument("--debug"); ap.add_argument("--plain", action="store_true", help="write version 1, without packed sections")
-    a = ap.parse_args(); rng = np.random.default_rng(7)
-    osm, dem = Osm(), Dem(); log("raw data loaded")
-
-    # roads in plan
-    edges, pos, sig = load_edges(osm, a.width_scale); edges = clip_to_bounds(edges, pos); edges = merge_degree2(largest_component(edges))
-    smooth_horizontal(edges, pos); net = Net(edges, pos); log(f"network: {len(edges)} edges, {net.nn} nodes, {len(net.sa)} slices")
-    d3 = dem.blurred(3.0); du = d3(net.ux[:, 0], net.ux[:, 1])
-    P = heights.Pairs(net); cross, rel, geo = heights.relate(net, P, du); heights.limit_widths(net, P, rel, geo, du); log(f"{len(cross)} grade-separated crossings")
-    areas = ds.osm_areas(osm); water = co.clean(shapely.union_all([g for t, g in areas if t.get("natural") == "water" and t.get("water") != "wastewater"]))
-
-    # heights, then bridges; roads that cannot meet their neighbour on one slope become decks and the solve is repeated
-    river = river_levels(net, water, dem); forced = np.zeros(len(net.sa), bool); free = None
-    for rnd in range(3):
-        h, dv = heights.solve(net, P, rel, geo, du, free, river); net.h = h
-        deck = dk.flag_decks(net, P, rel, forced, h); more, free2 = heights.conflicts(net, P, rel, deck, dv)
-        if not more.any(): break
-        log(f"  {more.sum()} slices cannot share a slope with their neighbour, made decks"); forced |= more; free = free2 if free is None else free | free2
-    net.h_at = lambda e, f: h[net.u[e]] * (1 - f) + h[net.u[e + 1]] * f if e + 1 < net.ne and net.eid[e + 1] == net.eid[e] else h[net.u[e]]
-    dend, ends = dk.end_distance(net, deck); sheet, ns = dk.sheets(net, deck, h, rel, P); log(f"decks: {net.slen[deck].sum() / 1000:.1f} km ({net.slen[net.sbr].sum() / 1000:.1f} km tagged as bridge), {len(ends)} ends")
-    level = tr.water_level(water, dem, lambda g: mask(g, CELL, NX, NZ, 0)); T, ybase, D, seat = tr.build(net, h, deck, dend, sheet, ns, dem, level)
-
-    # ground surfaces in plan
-    ground = ~deck | seat; hwy = net.ecls[net.seid] <= RAMP; box = shapely.box(X0, Z0, X1, Z1)
-    nid, js = co.junction_shapes(net, ground); jh = np.array([min(edges[i].cls for i, _ in net.nodeedges[n]) <= RAMP and all(edges[i].cls <= RAMP for i, _ in net.nodeedges[n]) for n in nid], bool)
-    js = np.array(js, object)
-    road = co.clean(shapely.union_all(np.r_[dk.quads(net, np.nonzero(ground & ~hwy)[0]), js[~jh]])).intersection(box)
-    high = co.clean(shapely.union_all(np.r_[dk.quads(net, np.nonzero(ground & hwy)[0]), js[jh]])).intersection(box).difference(road)
-    allroad = shapely.union_all([road, high]); log("road shapes")
-    deckpoly_raw = shapely.union_all(dk.quads(net, np.nonzero(deck)[0], .3))
-    # sidewalks along the bigger streets, and along every street where the city is dense
-    ur = urban(areas); mid = (net.x[net.sa] + net.x[net.sb]) / 2; dense = ur[np.clip(((mid[:, 1] - Z0) / CELL).astype(int), 0, NZ - 1), np.clip(((mid[:, 0] - X0) / CELL).astype(int), 0, NX - 1)] > .36
-    city = (net.ecls[net.seid] > RAMP) & ((net.ecls[net.seid] < RES) | (net.ecls[net.seid] == RES) & dense); jc = np.array([any(city[edges[i].s0 - i + (0 if st else edges[i].n - 1)] for i, st in net.nodeedges[n]) for n in nid]) & ~jh
-    walk_src = shapely.union_all(np.r_[dk.quads(net, np.nonzero(~deck & city)[0], 2.6), shapely.buffer(js[jc], 2.6)])
-    walk = co.clean(walk_src.difference(shapely.union_all([allroad, water])), .08).intersection(box)
-    parking, paths = lots(osm, areas); top = shapely.union_all([allroad, walk]); parking = co.clean(parking.difference(shapely.union_all([top, water])).intersection(box), .15); paths = co.clean(paths.difference(shapely.union_all([top, parking, water])).intersection(box), .1)
-    wet = co.clean(tr.shore(T, level, water.intersection(box)).difference(allroad), .1); log("sidewalks, parking, paths")
-
-    # bridges
-    D_ = bg.Decks(net, h, deck, dend, sheet, ns, T, allroad, allroad)
-    deckpoly = shapely.union_all(D_.poly)
-
-    # paint
-    nodes_xy = net.ux[:net.nn]; deg = np.array([len(net.nodeedges[n]) for n in range(net.nn)]); cand = np.nonzero(deg >= 3)[0]; snodes = set()
-    for p in sig:
-        if not box.contains(shapely.Point(*p)): continue
-        d = np.hypot(*(nodes_xy[cand] - p).T); k = np.argmin(d)
-        if d[k] < 32: snodes.add(int(cand[k]))
-    snodes = [n for n in snodes if any(edges[i].cls > RAMP for i, _ in net.nodeedges[n])]
-    Q, C, S = ds.paint(net, h, sig, snodes); ondeck = deck[S] & ~seat[S]; qp = shapely.polygons(Q); inb = shapely.within(qp, box); Q, C, S, ondeck, qp = Q[inb], C[inb], S[inb], ondeck[inb], qp[inb]
-    g = ~ondeck; layers = [("water", wet), ("parking", parking), ("path", paths), ("sidewalk", walk), ("road", road), ("highway", high), ("white", qp[g & (C == 0)]), ("yellow", qp[g & (C == 1)])]
-    dq, dc, ds_ = Q[ondeck], C[ondeck], sheet[S[ondeck]]; dpos = dq.reshape(-1, 2); dy = np.zeros(len(dpos)); sv = np.repeat(ds_, 4)
-    for s in np.unique(sv): m = sv == s; dy[m] = D_.height(s, dpos[m])
-    dpos = np.column_stack([dpos[:, 0], dy + .03, dpos[:, 1]]); b = np.arange(len(dq))[:, None] * 4; didx = np.concatenate([b + [0, 1, 2], b + [0, 2, 3]]) if len(dq) else np.zeros((0, 3), int)
-    A, B_, C_ = (dpos[didx[:, k]] for k in range(3)); s = (B_[:, 0] - A[:, 0]) * (C_[:, 2] - A[:, 2]) - (B_[:, 2] - A[:, 2]) * (C_[:, 0] - A[:, 0]); didx[s > 0] = didx[s > 0][:, ::-1]
-    log(f"paint: {len(Q)} marks, {len(snodes)} signal junctions")
-    drapes = dr.drape_layers(layers); order = {n: i for i, n in enumerate(LAYERS)}; drapes.sort(key=lambda d: (order[d[0]], d[2], d[1])); log(f"drapes: {len(drapes)} pieces, {sum(len(d[4]) for d in drapes)} triangles")
-
-    # walls, buildings, props
-    esdeck = np.ones(net.ne, bool); esdeck[net.sa[~(deck & ~seat)]] = False; esdeck[net.sb[~(deck & ~seat)]] = False
-    keep = shapely.buffer(allroad, 0); shapely.prepare(keep)
-    med = ds.medians(net, P, rel, h, T, esdeck, lambda p, q: not keep.dwithin(shapely.LineString([p, q]), .35))
-    walls = np.vstack([D_.wall_rows()] + [np.array(w, float).reshape(-1, 7) for w in (D_.pierwalls, D_.abut, med)]); log(f"walls: {len(walls)} ({len(med)} median)")
-    blocked = shapely.union_all([shapely.union_all([allroad, walk]).buffer(.35), deckpoly.buffer(1.2)]); info, bxz = ds.buildings(areas, blocked, T, rng)
-    bpoly = [shapely.Polygon(bxz[int(r[0]):int(r[0] + r[1])]) for r in info]
-    solid = shapely.union_all([allroad, deckpoly]); L = ds.lamps(net, h, sheet, solid); L = lamp_filter(L, net, h); ly = np.where(np.isnan(L[:, 1]), tr.sample(T, L[:, 0], L[:, 2]) - .05, L[:, 1]); L[:, 1] = ly
-    sg = ds.signals(net, h, snodes, solid); sg = np.array([(x, tr.sample(T, [x], [z])[0], z, y) for x, z, y in sg])
-    tre = ds.trees(osm, net, areas, [solid, walk, parking, wet] + bpoly, T, rng); log(f"props: {len(tre)} trees, {len(L)} lamps, {len(sg)} signals")
-    lms = ds.landmarks(osm, areas, T)
-    lc = landcover(areas, wet, ur); surf = raster([(wet, 4), (parking, 3), (paths, 7), (walk, 2), (road, 1), (high, 1)])
-    graph, gpts = make_graph(net, h, deck, snodes)
-
-    # write
-    sec, hdr = [], dict(version=1 if a.plain else 2, widthScale=a.width_scale, bounds=dict(minX=X0, maxX=X1, minZ=Z0, maxZ=Z1), grid=dict(nx=NX, nz=NZ, cell=CELL, x0=X0, z0=Z0, yBase=float(ybase)), chunk=CHUNK,
-                        surfaceGrid=dict(nx=surf.shape[1], nz=surf.shape[0], cell=2, x0=X0, z0=Z0), sections={}, landmarks=lms, graph=graph)
-    off = 0
-    def packed(v):                                                # low bytes first, then high bytes
-        v = (np.asarray(v, np.int64).ravel() & 0xffff).astype("<u2"); return v if a.plain else np.frombuffer(np.frombuffer(v.tobytes(), "u1").reshape(-1, 2).T.tobytes(), "<u2")
-    def put(name, arr, dt):
-        nonlocal off
-        b = np.ascontiguousarray(arr, dtype=dict(u8="<u1", u16="<u2", i16="<i2", u32="<u4", f32="<f4")[dt]).tobytes(); hdr["sections"][name] = dict(dtype=dt, offset=off, count=int(np.size(arr))); b += b"\0" * (-len(b) % 4); sec.append(b); off += len(b)
-    H16 = np.round((T - ybase) * 100).astype(np.int64)
-    if not a.plain: r = np.diff(H16.ravel(), prepend=0); H16 = r - np.r_[np.zeros(NX, int), r[:-NX]]
-    put("terrainH", packed(H16), "u16"); put("landcover", lc, "u8"); put("surface", surf, "u8")
-    dl, v0, i0 = [], 0, 0
-    for (n, cx, cz, v, f) in drapes: dl.append(dict(layer=n, cx=cx, cz=cz, v0=v0, nv=len(v), i0=i0, ni=f.size)); v0 += len(v); i0 += f.size; assert len(v) < 65536
-    hdr["drapes"] = dl; XZ = np.concatenate([d[3] for d in drapes]).astype(np.int64); IX = [d[4].ravel() for d in drapes]
-    if not a.plain: XZ = np.diff(XZ // 15, axis=0, prepend=0); IX = [np.maximum.accumulate(np.r_[0, i + 1])[:-1] - i for i in IX]
-    put("drapeXZ", packed(XZ), "u16"); put("drapeIdx", packed(np.concatenate(IX)), "u16")
-    c = D_.pos[D_.idx].mean(1); cx = np.clip((c[:, 0] - X0) // CHUNK, 0, NCX - 1).astype(int); cz = np.clip((c[:, 2] - Z0) // CHUNK, 0, NCZ - 1).astype(int); key = cz * NCX + cx; o = np.lexsort(((c[:, 0] // 6), (c[:, 2] // 6), key)); key = key[o]
-    u, st, cn = np.unique(key, return_index=True, return_counts=True); hdr["deckChunks"] = [dict(cx=int(k % NCX), cz=int(k // NCX), i0=int(s * 3), ni=int(n * 3)) for k, s, n in zip(u, st, cn)]
-    di = D_.idx[o]; fu, fi = np.unique(di, return_index=True); vo = fu[np.argsort(fi)]; re = np.empty(len(D_.pos), int); re[vo] = np.arange(len(vo))
-    q8 = lambda v: np.round(np.asarray(v) * 256) / 256                # 4 mm, compresses far better than full floats
-    put("deckPos", q8(D_.pos[vo]), "f32"); di = re[di].ravel(); put("deckIdx", di if a.plain else np.maximum.accumulate(np.r_[0, di + 1])[:-1] - di, "u32"); put("deckPaintPos", q8(dpos), "f32"); put("deckPaintIdx", didx, "u32"); put("deckPaintColor", np.repeat(dc, 4), "u8")
-    put("deckEdges", q8(D_.edges), "f32"); put("piers", q8(D_.piers), "f32"); put("walls", q8(walls), "f32"); put("bldXZ", np.round(bxz * 8) / 8, "f32"); put("bldInfo", np.column_stack([info[:, :2], np.round(info[:, 2:4] * 8) / 8, info[:, 4], np.round(info[:, 5] * 64) / 64]), "f32")
-    put("trees", np.round(tre * 16) / 16, "f32"); put("lamps", np.round(L * 16) / 16, "f32"); put("signals", np.round(sg * 16) / 16, "f32"); put("graphPts", np.column_stack([np.round(gpts[:, 0] * 16) / 16, np.round(gpts[:, 1] * 64) / 64, np.round(gpts[:, 2] * 16) / 16]), "f32")
-    js_ = json.dumps(hdr, separators=(",", ":")).encode(); js_ += b" " * (-(len(js_) + 4) % 4); out = pathlib.Path(a.out); out.parent.mkdir(exist_ok=True); tmp = out.with_suffix(".tmp%d" % os.getpid())
-    raw = struct.pack("<I", len(js_)) + js_ + b"".join(sec); tmp.write_bytes(gzip.compress(raw, 9, mtime=0)); os.replace(tmp, out)
-    log(f"wrote {out} {out.stat().st_size / 1e6:.2f} MB (raw {len(raw) / 1e6:.1f} MB)")
-    for n, s in sorted(hdr["sections"].items(), key=lambda q: -len(sec[list(hdr["sections"]).index(q[0])]))[:9]: log(f"   {n:12s} {len(gzip.compress(sec[list(hdr['sections']).index(n)], 6)) / 1e3:7.0f} kB")
-    log(f"   header       {len(gzip.compress(js_, 6)) / 1e3:7.0f} kB")
-    if a.debug:
-        import pickle; d = pathlib.Path(a.debug); d.mkdir(exist_ok=True, parents=True)
-        net.h_at = None; pickle.dump(dict(net=net, h=h, deck=deck, seat=seat, sheet=sheet, dend=dend, T=T, D=D, du=du), open(d / "build.pkl", "wb"))
+ROOT, STATE = HERE.parent.parent, CACHE / "tiles"
+BLOCK, MARGIN = 4, 3                    # tiles a process takes at a time, chunks of surroundings it looks at
+INPUTS = [CACHE / "survey" / "controls.npz", CACHE / "survey" / "houses.npz", *trees.INPUTS]                # files the build reads besides those named in build_hash, e.g. [*(CACHE / "survey").glob("*.npy")]
 
 
-def river_levels(net, water, dem):
-    """Lowest height allowed for roads over open water."""
-    shapely.prepare(water); m = shapely.contains_xy(water, net.ux[:, 0], net.ux[:, 1]); i = np.nonzero(m)[0]; return i, dem.blurred(3)(net.ux[i, 0], net.ux[i, 1]) + 3.4
+def build_hash(extra=()):
+    """Changes with every module the build uses and every input. `extra` = more files the build reads, a file that is missing counts as well. Large ones by size and time, small ones by what is in them."""
+    h = hashlib.md5(); used = {pathlib.Path(m.__file__) for m in list(sys.modules.values()) if getattr(m, "__file__", None)} | {HERE / "build.py"}
+    for f in sorted(q for q in used if q.parent == HERE) + sorted((HERE / "detail").glob("*.json.gz")): h.update(f.name.encode() + f.read_bytes())
+    for n in ("osm.pkl", "dem.npy", "nlcd.npy", "kent.json"): q = (CACHE / n).stat(); h.update(f"{n} {q.st_size} {q.st_mtime_ns}".encode())
+    for f in sorted(county.DIR.glob("[!p]*.npy")): h.update(f.read_bytes())          # the solved roads
+    for f in sorted(map(pathlib.Path, extra)): q = f.stat() if f.exists() else None; h.update(f.name.encode() + (b"-" if q is None else f.read_bytes() if q.st_size < 5e7 else f"{q.st_size} {q.st_mtime_ns}".encode()))
+    return h.hexdigest()[:12]
 
 
-def lots(osm, areas):
-    """Parking areas and minor service lanes (surface only, not in the graph), and footpaths away from streets."""
-    lot = [g for t, g in areas if t.get("amenity") == "parking" and t.get("parking") in (None, "surface", "lane", "street_side") and t.get("building", "no") == "no"]; path = []
-    for w in osm.ways.values():
-        t = w.get("tags", {}); hw = t.get("highway")
-        if not hw or drivable(t) or t.get("tunnel") or t.get("bridge", "no") != "no" or t.get("covered") == "yes" or t.get("indoor") == "yes": continue
-        l = osm.line(w)
-        if len(l) < 2: continue
-        if hw == "service": 
-            if shapely.LineString(l).length < 28 or t.get("service") == "driveway": continue
-            lot.append(shapely.LineString(l).buffer(2.6 if t.get("service") in ("driveway", "parking_aisle") else 3.0, 2, join_style="mitre", cap_style="flat"))
-        elif hw in ("footway", "path", "cycleway", "pedestrian") and t.get("footway") not in ("sidewalk", "crossing", "access_aisle", "link", "traffic_island"): path.append(shapely.LineString(l).buffer(1.7 if hw == "cycleway" else 1.3, 2, join_style="mitre", cap_style="flat"))
-    path += [g for t, g in areas if t.get("highway") == "pedestrian"]
-    big = lambda g, m: shapely.multipolygons([p for p in co.polys_of(g) if p.area > m])
-    return big(shapely.union_all(lot), 180), big(shapely.union_all(path), 60)
-
-
-def raster(items):
-    c = 2; W, H = (X1 - X0) // c, (Z1 - Z0) // c; out = np.zeros((H, W), np.uint8)
-    for g, v in items: out[mask(g, c, W, H)] = v
+def details():
+    """The measured neighbourhoods that reach into FR."""
+    out = []; box = shapely.box(*FR.rect)
+    for f in sorted((HERE / "detail").glob("*.json.gz")):
+        d = json.load(gzip.open(f)); d["poly"] = shapely.make_valid(shapely.Polygon(d["area"]))
+        if d["poly"].intersects(box): shapely.prepare(d["poly"]); out.append(d)
     return out
 
 
-def mask(g, c, W, H, at=.5):
-    im = Image.new("1", (W, H)); d = ImageDraw.Draw(im); f = lambda r: [tuple(q) for q in ((np.asarray(r.coords) - [X0, Z0]) / c - at)]
-    for p in sorted(co.polys_of(g), key=lambda p: -shapely.Polygon(p.exterior).area):
-        d.polygon(f(p.exterior), fill=1)
-        for r in p.interiors: d.polygon(f(r), fill=0)
-    return np.asarray(im)
+# ── the two passes ────────────────────────────────────
+
+def load(i, j, ni, nj):
+    """Frame, roads and map data of a block with its margin."""
+    FR.tiles(i, j, ni, nj, MARGIN); r = FR.rect; b = county.block(r); osm = Osm(r); areas = ds.osm_areas(osm); water = [(t, g) for t, g in areas if tr.is_water(t)]; dem = Dem(); return b, osm, areas, dem, tr.water_level(water, dem)
 
 
-def urban(areas):
-    """Share of ground covered by buildings and parking within ~50 m, on the terrain grid."""
-    from scipy.ndimage import gaussian_filter
-    g = np.zeros((NZ, NX))
-    for t, p in areas:
-        if t.get("building", "no") != "no" or t.get("amenity") == "parking":
-            x0, z0, x1, z1 = p.bounds; i0, i1, j0, j1 = (int(np.clip(v, 0, m)) for v, m in (((x0 - X0) / CELL, NX), ((x1 - X0) / CELL + 1, NX), ((z0 - Z0) / CELL, NZ), ((z1 - Z0) / CELL + 1, NZ)))
-            if i1 > i0 and j1 > j0: g[j0:j1, i0:i1] += p.area / ((i1 - i0) * (j1 - j0) * CELL * CELL)
-    return gaussian_filter(np.minimum(g, 1), 7)
+def ground_pass(a):
+    """Pass 1: the ground of a whole block, kept for its tiles."""
+    i, j = a; ni, nj = min(BLOCK, WNX - i), min(BLOCK, WNZ - j); b, osm, areas, dem, level = load(i, j, ni, nj); T, gap = tr.build(b.net, b.h, b.deck, b.dend, b.sheet, dem, level)
+    T = tr.rounded(T, gap, tr.raster([g for t, g in areas if t.get("building", "no") != "no"])); K = Chunks(MARGIN - 1, MARGIN - 1, FR.ncx - MARGIN + 1, FR.ncz - MARGIN + 1)
+    D = bg.Decks(b.net, b.h, b.dend, b.sheet, T, K); both = np.stack([T, D.push_down()]); S = tr.Store(STATE / "ground.npy")
+    for x in range(i, i + ni):
+        for z in range(j, j + nj): S.write(both, x, z)
+    S.a.flush(); return a
 
 
-def landcover(areas, wet, dens):
-    m = lambda g: mask(g, CELL, NX, NZ, 0); lc = np.zeros((NZ, NX), np.uint8); pick = lambda f: [g for t, g in areas if f(t)]; U = lambda l: shapely.union_all(l) if l else shapely.Polygon()
-    lc[dens > .33] = 1
-    lc[m(U(pick(lambda t: t.get("landuse") in ("industrial", "commercial", "retail", "railway", "construction"))))] = 1
-    lc[m(U(pick(lambda t: t.get("leisure") in ("park", "golf_course", "garden", "pitch", "dog_park", "playground") or t.get("landuse") in ("grass", "cemetery", "recreation_ground"))))] = 2
-    lc[m(U(pick(lambda t: t.get("natural") == "wood" or t.get("landuse") == "forest")))] = 4
-    lc[m(wet)] = 3; return lc
+def tile_pass(a):
+    """Pass 2: everything that stands on the ground, and the files of the tiles in `owned`."""
+    (i, j), owned, build, out = a; ni, nj = min(BLOCK, WNX - i), min(BLOCK, WNZ - j); b, osm, areas, dem, level = load(i, j, ni, nj); net, h, deck = b.net, b.h, b.deck; T0, T = tr.Store(STATE / "ground.npy", "r").read(); more = details()
+    K = Chunks(MARGIN - 2, MARGIN - 2, FR.ncx - MARGIN + 2, FR.ncz - MARGIN + 2); own = Chunks(MARGIN, MARGIN, FR.ncx - MARGIN, FR.ncz - MARGIN); mine = np.nonzero((K.cx >= MARGIN) & (K.cx < FR.ncx - MARGIN) & (K.cz >= MARGIN) & (K.cz < FR.ncz - MARGIN))[0]
+    seat = tr.seated(net, deck, b.dend); dens = gd.urban(areas); S = gd.Surfaces(K, net, ~deck | seat, osm, areas, dens, T, level, more); some = lambda G: shapely.get_parts(G[~shapely.is_empty(G)]); road = some(shapely.intersection(S.all, K.box))
+    D = bg.Decks(net, h, b.dend, b.sheet, T0, K).finish(T, road); decks = np.array([g for _, _, g in D.cell] + [None], object)[:-1]
+
+    # markings: on the ground, and lifted onto the decks
+    con = controls.block(FR.rect, county.REACH); Q, C, s = ds.paint(net, h, con, S.dense); on = deck[s] & ~seat[s]; run = ds.runways(osm); white = np.concatenate([Q[~on & (C == 0)], run]); layers = {k: G[mine] for k, G in S.layers().items()} | dict(white=own.gather(shapely.polygons(white)), yellow=own.gather(shapely.polygons(Q[~on & (C == 1)])))
+    inn = ((Q > [FR.x0 + CHUNK, FR.z0 + CHUNK]) & (Q < [FR.x1 - CHUNK, FR.z1 - CHUNK])).all((1, 2)); k = on & inn; at = Q[k].reshape(-1, 2); y = D.heights(np.repeat(D.sheet[s[k]], 4), at) + .03 if k.any() else np.zeros(0); pos = np.column_stack([at[:, 0], y, at[:, 1]]); q = np.arange(k.sum())[:, None] * 4; idx = np.concatenate([q + [0, 1, 2], q + [0, 2, 3]])
+    n = np.cross(pos[idx[:, 1]] - pos[idx[:, 0]], pos[idx[:, 2]] - pos[idx[:, 0]])[:, 1] < 0; idx[n] = idx[n][:, ::-1]
+    drapes = dr.drape(own, layers, {k: G[mine] for k, G in S.above().items()})
+
+    # walls and buildings
+    es = np.ones(net.ne, bool); es[net.sa[~(deck & ~seat)]] = es[net.sb[~(deck & ~seat)]] = False; roads = pr.Taken([road, decks]); ahead = pr.ends(net); solid = pr.Taken([road, decks, ahead, some(S.gravel)]); lines = shapely.STRtree(road)
+    def close(A, B): r = np.zeros(len(A), bool); r[lines.query(shapely.linestrings(np.stack([A, B], 1)), predicate="dwithin", distance=.35)[0]] = True; return r
+    med = ds.medians(net, b.P, b.rel, h, T, es, close); walk = some(S.sidewalk); wet = some(S.water); lc = gd.landcover(areas, wet, dens, more); farm = gaussian_filter((lc == 5).astype(np.float32), 12)
+    blocked = np.concatenate([shapely.buffer(road, .35), shapely.buffer(walk, .35), shapely.buffer(some(S.gravel), .35), shapely.buffer(decks, 1.2)]) if len(road) else decks
+    info, ring, homes = bd.buildings(areas, blocked, T, dem, dens, farm, more, [q for q, _ in ds.LANDMARKS])
+    houses = [shapely.polygons(shapely.linearrings(ring, indices=np.repeat(np.arange(len(info)), info[:, 1].astype(int))))] if len(info) else []; taken = pr.Taken([road, decks, ahead, walk, wet, some(S.parking), some(S.drive), some(S.pool), some(S.gravel)] + houses)
+
+    # props
+    lamp = pr.lamps(net, h, b.sheet, S, solid, pr.Taken([road, some(S.gravel)]), T)
+    built = pr.Taken([np.zeros(0, object)] + houses); light = pr.signals(net, h, b.sheet, con, solid, T, built); sign = pr.signs(net, h, con, T, solid, pr.Taken([some(S.parking), some(S.drive), some(S.path), some(S.pool), wet] + houses), pr.Taken([walk]), np.concatenate([lamp, light]), built)
+    taken = pr.Taken([taken.tree.geometries, pr.views(light, sign)]); posts = shapely.buffer(shapely.points(np.concatenate([light, sign[:, :4]])[:, [0, 2]]), .4)
+    lc = trees.floor(lc, dens); tree = trees.trees(owned, osm, net, areas, S, lc, dens, homes, taken, decks, more); tree = pr.sight(tree, light, sign, gd.at_grid(lc, tree[:, 0], tree[:, 1]) == 4)
+    body, stop = pr.solids(osm, areas, T, pr.Taken([road, decks, ahead, walk, some(S.parking), posts]), solid, covered(areas, net, D, T)); tint = None; info, ring, body, stop = bd.beside(info, ring, body, stop, T, more)
+    for d in more:                                              # their own bodies, with the pylons that stand there, in place of the mapped ones
+        r, w = np.array(d["solids"], float).reshape(-1, 9), np.array(d["walls"], float).reshape(-1, 5); y = lambda x, z: tr.sample(T, x, z); beam = r[:, 0] == 3; r = r[beam | (r[:, 6] > 4) | ~roads.near(r[:, [1, 3]], .3)]; beam = r[:, 0] == 3
+        r = pr.clear(r, 0, solid); beam = r[:, 0] == 3; r[:, 2] += y(r[:, 1], r[:, 3]); r[beam, 6] += y(r[beam, 5], r[beam, 7]); g = np.stack([y(w[:, 0], w[:, 1]), y(w[:, 2], w[:, 3])]); out_of = lambda x, z: ~shapely.contains_xy(d["poly"], x, z)
+        body = np.concatenate([body[out_of(body[:, 1], body[:, 3])], r]); stop = np.concatenate([stop[out_of(stop[:, 0], stop[:, 1])], np.column_stack([w[:, :4], g.min(0) - .5, g.max(0) + w[:, 4], np.full(len(w), WALL_BARRIER)])])
+        tint = tinted(d, T.shape, tint)
+    walls = np.concatenate([np.asarray(w, float).reshape(-1, 7) for w in (D.walls, med, stop)]); surf = S.raster(pack.SURFACE_OF); size = {}; over = 0.0
+    for x, z, t in cut.tiles(owned, FR.x0, FR.z0, T, lc, surf, drapes, tint=tint, deck=dict(pos=D.pos, idx=D.idx, paint_pos=pos, paint_idx=idx, paint_color=np.repeat(C[k], 4), edges=D.edges, piers=D.piers), walls=walls, bld=(info, ring), trees=tree, lamps=lamp, signals=light, signs=sign, solids=body):
+        for w in [np.asarray(t[n])[:, :m] for n, m in (("walls", 4), ("bldXZ", 2)) if n in t]: over = max(over, -w.min(), w.max() - TILE)
+        f = pack.tile_bytes(build, x, z, **t); pack.write(pathlib.Path(out) / f"t_{x}_{z}.bin.gz", f); size[x, z] = (len(f), round(float(over), 2))
+    return a[0], size
 
 
-def lamp_filter(L, net, h):
-    """No lamp may stand in a lane of any road near its own height."""
-    p = L[:, [0, 2]]; y = L[:, 1]; pi, si, t, d = net.segs_near(p, net.w.max()); w = net.w[net.sa[si]] * (1 - t) + net.w[net.sb[si]] * t; hs = h[net.u[net.sa[si]]] * (1 - t) + h[net.u[net.sb[si]]] * t
-    bad = (d < w + .15) & (np.isnan(y[pi]) | (np.abs(hs - y[pi]) < 4)); k = np.ones(len(L), bool); k[pi[bad]] = False; return L[k]
+def covered(areas, net, D, T):
+    """Covered bridges as (x, z, yaw, length, width, y of the floor); as wide as the road that runs through."""
+    out = []
+    for t, g in areas:
+        if t.get("bridge") != "covered" and t.get("bridge:structure") != "covered": continue
+        c = np.asarray(g.minimum_rotated_rectangle.exterior.coords)[:4]; m = c.mean(0); a, b = c[1] - c[0], c[2] - c[1]; a, b = (a, b) if np.hypot(*a) > np.hypot(*b) else (b, a); L, W = np.hypot(*a), np.hypot(*b)
+        if not (FR.x0 + 60 < m[0] < FR.x1 - 60 and FR.z0 + 60 < m[1] < FR.z1 - 60): continue
+        pi, si, _, d = net.segs_near(m[None], 6.0); k = si[D.sheet[si] >= 0]; ends = np.stack([m - a * .55, m + a * .55])
+        y = float(tr.sample(T, ends[:, 0], ends[:, 1]).mean()) if not len(k) else float(D.height(D.sheet[k[0]], m[None])[0]); out.append((*m, float(np.arctan2(a[0], a[1])), L, W if not len(k) else 2 * net.w[net.sa[k[0]]] + 1.0, y))
+    return out
 
 
-def width_cuts(w, sl):
-    """Where to split a road whose width changes, so that lanes counted from the graph width lie on the painted ones."""
-    n = len(w) - 1; cum = np.r_[0, np.cumsum(sl)]; best = None
-    if w.max() - w.min() < .9 or cum[-1] < 60: return []
-    for k in range(1, n):
-        if min(cum[k], cum[-1] - cum[k]) < 28: continue
-        c = sum(np.abs(q - np.median(q)).sum() for q in (w[:k + 1], w[k:]))
-        if best is None or c < best[0]: best = (c, k)
-    if best is None or best[0] > .8 * np.abs(w - np.median(w)).sum(): return []
-    k = best[1]; return width_cuts(w[:k + 1], sl[:k]) + [k] + [k + q for q in width_cuts(w[k:], sl[k:])]
+def tinted(d, shape, tint):
+    """Ground colours of a detail area on the grid of FR. Black = no photo: there the landcover keeps its colour."""
+    t = d.get("tint")
+    if not t: return tint
+    if tint is None: tint = np.zeros((*shape, 3), np.uint8)
+    a = np.frombuffer(base64.b64decode(t["rgb"]), np.uint8).reshape(t["nz"], t["nx"], 3); i, j = round((t["x0"] - FR.x0) / CELL), round((t["z0"] - FR.z0) / CELL); i0, j0, i1, j1 = max(i, 0), max(j, 0), min(i + t["nx"], shape[1]), min(j + t["nz"], shape[0])
+    if i1 <= i0 or j1 <= j0: return tint
+    gx, gz = tr.grid(); m = shapely.contains_xy(d["poly"], gx[j0:j1, i0:i1], gz[j0:j1, i0:i1]); tint[j0:j1, i0:i1][m] = np.maximum(a[j0 - j:j1 - j, i0 - i:i1 - i][m], 1); return tint
 
 
-def make_graph(net, h, deck, snodes):
-    """Split edges where a deck starts or ends so the deck flag is exact, and where the width changes for good."""
-    nodes = [[round(float(net.ux[n, 0]), 2), round(float(h[n]), 2), round(float(net.ux[n, 1]), 2), int(n in set(snodes))] for n in range(net.nn)]; names, ni, E, pts, np_ = [], {}, [], [], 0
-    for i, e in enumerate(net.edges):
-        s0 = e.s0 - i; d = deck[s0:s0 + e.n]; cuts = [0] + [k for k in range(1, e.n) if d[k] != d[k - 1]] + [e.n]; a = net.nodeid[e.a]
-        cuts = sorted(set(cuts + [p + c for p, q in zip(cuts, cuts[1:]) for c in width_cuts(net.w[e.s0 + p:e.s0 + q + 1], net.slen[s0 + p:s0 + q])]))
-        if e.name not in ni: ni[e.name] = len(names); names.append(e.name)
-        for p, q in zip(cuts, cuts[1:]):
-            k = np.arange(e.s0 + p, e.s0 + q + 1); xyz = np.column_stack([net.x[k, 0], h[net.u[k]], net.x[k, 1]])
-            if q == e.n: b = net.nodeid[e.b]
-            else: b = len(nodes); nodes.append([round(float(v), 2) for v in xyz[-1]] + [0])
-            E.append([a, b, round(float(2 * min(np.median(net.w[k]), (1 if d[p] else 1.1) * net.w[k].min())), 2), e.lanes, int(e.oneway), int(e.cls), ni[e.name], e.speed, int(d[p]), np_, len(k)]); pts.append(xyz); np_ += len(k); a = b
-    return dict(nodes=nodes, edges=E, names=names, classes=CLASSES), np.concatenate(pts)
+# ── running them ──────────────────────────────────────
+
+def guarded(job):
+    """One block in a worker. Returns (name, result or error, seconds, peak GB)."""
+    f, a = job; t = time.time(); sys.stdout = open(os.devnull, "w")
+    try: r = f(a), None
+    except Exception: r = None, traceback.format_exc()
+    sys.stdout.close(); sys.stdout = sys.__stdout__; return a, *r, time.time() - t, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
+
+
+def run(name, f, jobs, n, done):
+    """All blocks through a pool of forked workers, which share the map data the parent has loaded; done(result) after each."""
+    if not jobs: return log(f"{name}: nothing to do")
+    t = time.time(); left = len(jobs); cpu = 0.0; bad = []; log(f"{name}: {left} blocks, {n} at a time")
+    with multiprocessing.get_context("fork").Pool(n, maxtasksperchild=1) as pool:
+        for a, r, err, s, gb in pool.imap_unordered(guarded, [(f, a) for a in jobs]):
+            left -= 1; cpu += s; at = a if isinstance(a[0], int) else a[0]
+            if err: bad.append(at); log(f"  block {at} FAILED\n{err}"); continue
+            done(r); log(f"  block {at}: {s:.0f} s, {gb:.2f} GB; {left} left, about {(time.time() - t) / (len(jobs) - left) * left / 60:.0f} min")
+    log(f"{name}: {time.time() - t:.0f} s, {cpu / len(jobs):.0f} s per block")
+    if bad: raise SystemExit(f"{len(bad)} blocks failed: {bad}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0]); ap.add_argument("--tiles", help="i0,j0,ni,nj: only this rectangle of the lattice, or 'city'"); ap.add_argument("--jobs", type=int, default=8); ap.add_argument("--out", default=str(ROOT / "public/map")); ap.add_argument("--pack", default=str(ROOT / "assets/city.pack")); ap.add_argument("--fresh", action="store_true"); a = ap.parse_args()
+    controls.ready(); build = build_hash(INPUTS); out = pathlib.Path(a.out); rects = CITY if a.tiles == "city" else [tuple(map(int, a.tiles.split(",")))] if a.tiles else [(0, 0, WNX, WNZ)]; want = sorted({(i, j) for i0, j0, ni, nj in rects for i in range(i0, i0 + ni) for j in range(j0, j0 + nj)}); assert all(0 <= i < WNX and 0 <= j < WNZ for i, j in want), "outside the lattice"
+    book = STATE / "done.json"; state = json.load(open(book)) if book.exists() and not a.fresh else {}
+    if state.get("build") != build or not (STATE / "ground.npy").exists(): state = dict(build=build, ground=[], tiles={}); tr.Store(STATE / "ground.npy", "w+")
+    def save(): pack.write(book, json.dumps(state).encode())
+    of = lambda i, j: (i // BLOCK * BLOCK, j // BLOCK * BLOCK); near = {of(min(max(i + x, 0), WNX - 1), min(max(j + z, 0), WNZ - 1)) for i, j in want for x in (-1, 0, 1) for z in (-1, 0, 1)}; key = lambda i, j: f"{out.resolve()}/t_{i}_{j}.bin.gz"
+    log(f"build {build}: {len(want)} tiles"); county.saved(); controls.saved(); Osm._raw = Osm._open(); gc.collect(); gc.freeze(); log("map data loaded")
+    def ground_done(r): state["ground"].append(list(r)); save()
+    run("ground", ground_pass, sorted(near - {tuple(q) for q in state["ground"]}), a.jobs, ground_done)
+    missing = [q for q in want if key(*q) not in state["tiles"] or not pathlib.Path(key(*q)).exists()]; blocks = {}
+    for q in missing: blocks.setdefault(of(*q), []).append(q)
+    def tiles_done(r): state["tiles"].update({key(*q): v for q, v in r[1].items()}); save()
+    run("tiles", tile_pass, [(b, q, build, str(out)) for b, q in sorted(blocks.items(), key=lambda b: -sum((out / f"t_{i}_{j}.bin.gz").stat().st_size if (out / f"t_{i}_{j}.bin.gz").exists() else 0 for i, j in b[1]))], a.jobs, tiles_done)
+
+    # the world file lists what belongs to this build; files of tiles that do not are removed
+    size, over = np.zeros((WNZ, WNX), int), 0.0
+    for f in out.glob("t_*.bin.gz"):
+        q = f.name[2:-7].split("_"); v = state["tiles"].get(str(f.resolve()))
+        if v is None: f.unlink()
+        else: size[int(q[1]), int(q[0])] = v[0]; over = max(over, v[1])
+    log(f"tiles: {(size > 0).sum()} files, {size.sum() / 1e6:.1f} MB, {size[size > 0].mean() / 1e3:.0f} kB on average, largest {size.max() / 1e3:.0f} kB, overhang {over:.1f} m")
+    G = tr.Store(STATE / "ground.npy", "r").a[1]; marks = ds.landmarks(lambda x, z: G[int((z - WZ0) // CELL), int((x - WX0) // CELL)]); city = [(i, j) for i0, j0, ni, nj in CITY for i in range(i0, i0 + ni) for j in range(j0, j0 + nj)]
+    whole = county.world(int(np.ceil(over)), size, build, marks); pack.write(out / "world.bin.gz", whole); log(f"world.bin.gz {len(whole) / 1e6:.2f} MB")
+    if all(size[j, i] for i, j in city):
+        part = np.zeros_like(size); part[tuple(np.array(city).T[::-1])] = size[tuple(np.array(city).T[::-1])]; files = {"world.bin.gz": county.world_cut(CITY, int(np.ceil(over)), part, build, marks), **{f"t_{i}_{j}.bin.gz": (out / f"t_{i}_{j}.bin.gz").read_bytes() for i, j in city}}
+        pack.write_pack(a.pack, build, files); log(f"{a.pack} {pathlib.Path(a.pack).stat().st_size / 1e6:.2f} MB")
+    else: log("city pack: not all of its tiles are built, left as it is")
 
 
 if __name__ == "__main__": main()

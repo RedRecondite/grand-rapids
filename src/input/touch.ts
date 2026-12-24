@@ -3,7 +3,7 @@ import { curve } from './pure';
 
 const CSS = `
 .tc{position:fixed;inset:0;z-index:15;pointer-events:none;font:600 14px/1 system-ui,sans-serif;user-select:none;-webkit-user-select:none}
-.tc[hidden]{display:none}
+.tc[hidden],body:has(.fullmap:not([hidden])) .tc{display:none}
 .tc button{position:absolute;pointer-events:auto;touch-action:none;border:1.5px solid #ffffff66;background:#14181d66;color:#fff;border-radius:50%;padding:0;font:inherit;-webkit-tap-highlight-color:transparent}
 .tc button.on{background:#ffffff40;border-color:#fff}
 .tc .tc-boost{right:calc(24px + env(safe-area-inset-right));bottom:calc(28px + env(safe-area-inset-bottom));width:92px;height:92px;border-color:#35c2ff}

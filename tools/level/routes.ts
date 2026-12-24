@@ -1,11 +1,15 @@
 /**
- * Genuinely different ways to run a race, with bot times: node tools/level/run.mjs tools/level/routes.ts
+ * Genuinely different ways to run a race, with bot times: node tools/level/run.mjs tools/level/routes.ts [race id] [--map DIR]
+ * A race that leaves the city needs the tiles in public/map, or in DIR.
  * Used to pick race endpoints and medal times. Also exports `alternatives` for the layout test.
  */
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { WorldSim } from '../../src/contracts';
-import { RACE } from '../../src/game/layout';
+import { RACE, RACES } from '../../src/game/layout';
 import { RoutePlanner } from '../../src/game/route';
 import { chainPoints, drive } from '../../tests/bot';
+import { loadAround, loadCounty } from '../../src/world/nodeWorld';
 import { loadSim } from './lib';
 
 export interface Route { eta: number; length: number; motorway: number; decks: string[]; streets: string[]; arcs: number[] }
@@ -33,10 +37,12 @@ export function routeLine(w: WorldSim, r: Route, from: Point, to: Point): number
   const near = (q: Point, a: number, b: number) => { let i = a, d = Infinity; for (let k = a; k < b; k++) { const e = Math.hypot(P[k * 3] - q.x, P[k * 3 + 2] - q.z); if (e < d) { d = e; i = k; } } return i; };
   return P.slice(near(from, 0, Math.min(n, 40)) * 3, near(to, Math.max(0, n - 70), n) * 3 + 3);
 }
-export async function main() {
-  const w = loadSim();
-  for (const r of alternatives(w, RACE.start, RACE.finish, RACE.start.yaw, 6)) {
-    const P = routeLine(w, r, RACE.start, RACE.finish), t = [[60, 26], [66, 30], [85, 34]].map(([v, grip]) => { const o = drive(w, P, v, grip); return `${v} m/s: ${o.time.toFixed(1)} s, avg ${(o.dist / o.time).toFixed(1)}, ${o.hits.length} hits${o.done ? '' : ' NOT FINISHED at ' + JSON.stringify(o.stuckAt)}`; });
+export async function main(args: string[]) {
+  const m = args.indexOf('--map'), map = m < 0 ? undefined : pathToFileURL(resolve(args.splice(m, 2)[1]) + '/');
+  const { start, finish } = RACES.find(r => r.id === args[0]) ?? RACE, city = loadSim(), far = [start, finish].some(p => city.edgeDistance(p.x, p.z) < 0), w = far ? loadCounty(map) : city;
+  for (const r of alternatives(w, start, finish, start.yaw, 6)) {
+    const P = routeLine(w, r, start, finish); if (far) for (let i = 0; i < P.length; i += 30) loadAround(w, P[i], P[i + 2], 200, map);
+    const t = [[60, 26], [66, 30], [85, 34]].map(([v, grip]) => { const o = drive(w, P, v, grip); return `${v} m/s: ${o.time.toFixed(1)} s, avg ${(o.dist / o.time).toFixed(1)}, ${o.hits.length} hits${o.done ? '' : ' NOT FINISHED at ' + JSON.stringify(o.stuckAt)}`; });
     console.log(`${r.eta.toFixed(0)} s planned, ${r.length.toFixed(0)} m, ${r.motorway.toFixed(0)} m motorway, decks: ${r.decks.join(', ')}\n  ${r.streets.join(', ')}\n  ${t.join(' | ')}`);
   }
 }

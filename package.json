@@ -8,8 +8,16 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "map:fetch": "python3 tools/map/fetch.py",
-    "map:build": "python3 tools/map/build.py"
+    "play": "node tools/play.mjs",
+    "flyover": "node tools/flyover.mjs",
+    "map:fetch": "python3 tools/map/fetch.py && python3 tools/map/fetch_detail.py",
+    "map:extract": "python3 tools/map/extract.py",
+    "map:detail": "python3 tools/map/detail.py",
+    "map:county": "python3 tools/map/county.py",
+    "map:build": "python3 tools/map/build.py",
+    "map:verify": "python3 tools/map/verify.py && python3 tools/map/verify.py --pack assets/city.pack",
+    "map:layout": "node tools/level/run.mjs tools/level/check.ts",
+    "map:render": "python3 tools/map/render.py"
   },
   "dependencies": {
     "three": "^0.188.0"

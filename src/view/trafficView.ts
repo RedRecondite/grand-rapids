@@ -144,11 +144,13 @@ export class TrafficView {
   /** leftover = seconds since the last sim step, to extrapolate so that cars do not judder. */
   update(cars: readonly TrafficCar[], leftover: number): void {
     for (const b of this.batches.values()) b.n = 0;
+    // Relative to a point nearby: far from the middle of the map 32-bit floats are too coarse for world coordinates
+    const o = this.group.position, near = cars.find(c => c.active); if (near) o.set(Math.round(near.x / 512) * 512, 0, Math.round(near.z / 512) * 512);
     for (const c of cars) {
       if (!c.active) continue;
       const b = this.batches.get(c.body)!, i = b.n++, s = c as Partial<{ vx: number; vy: number; vz: number; fade: number }>;
       const vx = s.vx ?? -Math.sin(c.yaw) * c.speed, vz = s.vz ?? -Math.cos(c.yaw) * c.speed;
-      this.p.set(c.x + vx * leftover, c.y + (s.vy ?? 0) * leftover, c.z + vz * leftover); this.q.set(c.quat.x, c.quat.y, c.quat.z, c.quat.w);
+      this.p.set(c.x + vx * leftover - o.x, c.y + (s.vy ?? 0) * leftover, c.z + vz * leftover - o.z); this.q.set(c.quat.x, c.quat.y, c.quat.z, c.quat.w);
       b.mesh.setMatrixAt(i, this.m.compose(this.p, this.q, this.one)); b.mesh.setColorAt(i, this.c.set(c.color));
       b.state.setXY(i, c.braking ? 1 : 0, s.fade ?? 1);
     }

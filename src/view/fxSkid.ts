@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { FXU } from './fxParticles';
+import { FXU, ORIGIN } from './fxParticles';
 
 const STRIDE = 8, VPS = 4, STEP = 0.4, LIFT = 0.022, LIFE = 26;
 
@@ -25,7 +25,7 @@ export class SkidMarks {
       transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4, uniforms: FXU,
       vertexShader: /* glsl */`
 attribute vec4 aInfo; uniform float uTime; varying vec2 vS; varying float vDirt;
-void main() { vec4 mv = viewMatrix * vec4(position, 1.); float age = uTime - aInfo.y;
+void main() { vec4 mv = modelViewMatrix * vec4(position, 1.); float age = uTime - aInfo.y;
   vS = vec2(aInfo.z, aInfo.x * (1. - smoothstep(${(LIFE * 0.6).toFixed(1)}, ${LIFE.toFixed(1)}, age)) * smoothstep(260., 120., -mv.z)); vDirt = aInfo.w; gl_Position = projectionMatrix * mv; }`,
       fragmentShader: /* glsl */`
 varying vec2 vS; varying float vDirt;
@@ -59,8 +59,10 @@ void main() { float e = 1. - pow(abs(vS.x), 4.), a = vS.y * e * (.82 + .18 * cos
     t.x = x; t.y = y; t.z = z; t.lx = lx; t.ly = ly; t.lz = lz; t.rx = rx; t.ry = ry; t.rz = rz; t.a = strength;
   }
   private vert(o: number, x: number, y: number, z: number, a: number, u: number, dirt: number) {
-    const d = this.data; d[o] = x; d[o + 1] = y; d[o + 2] = z; d[o + 3] = a; d[o + 4] = FXU.uTime.value; d[o + 5] = u; d[o + 6] = dirt;
+    const d = this.data; d[o] = x - ORIGIN.x; d[o + 1] = y; d[o + 2] = z - ORIGIN.z; d[o + 3] = a; d[o + 4] = FXU.uTime.value; d[o + 5] = u; d[o + 6] = dirt;
   }
+  /** The origin moves by (dx,dz). */
+  shift(dx: number, dz: number): void { for (let o = 0; o < this.data.length; o += STRIDE) { this.data[o] -= dx; this.data[o + 2] -= dz; } this.dirtyFrom = this.head; this.dirty = this.segments; }
   lift(): void { for (let i = 0; i < 4; i++) this.trail[i].on = false; }
 
   flush(): void {

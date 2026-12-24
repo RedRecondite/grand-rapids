@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CAR } from '../src/contracts';
 import { buildCar } from '../src/view/fxCarMesh';
-import { FXU, S, smokePool } from '../src/view/fxParticles';
+import { FXU, newOrigin, ORIGIN, S, smokePool } from '../src/view/fxParticles';
 import { SkidMarks } from '../src/view/fxSkid';
 import { smokeAtlas } from '../src/view/fxTextures';
 
@@ -26,6 +26,15 @@ describe('ring buffers', () => {
     for (let i = 0; i < 5; i++) p.spawn(); p.flush();
     expect(buf.updateRanges.map(r => [r.start, r.count]).sort((a, b) => a[0] - b[0])).toEqual([[0, 40], [140, 60]]); buf.onUploadCallback();
     FXU.uTime.value = 7; p.flush(); expect(p.mesh.visible).toBe(false);
+  });
+  it('keeps everything in place when the origin follows the player', () => {
+    const s = new SkidMarks(20), p = smokePool(4, smokeAtlas(8)), at = (m: { geometry: { getAttribute(n: string): { getX(i: number): number; getZ(i: number): number } } }, n: string, i: number) => { const a = m.geometry.getAttribute(n); return [a.getX(i) + ORIGIN.x, a.getZ(i) + ORIGIN.z]; };
+    expect(newOrigin(900, -500)).toBeNull();
+    const lay = (x: number) => { for (let i = 0; i <= 3; i++) s.wheel(0, x + i, 0, 30, 0, 1, 0, 1, 0, 0); S.x = x; S.z = 30; p.spawn(); };
+    lay(1400); const o = newOrigin(1600, 40)!; expect(o.x % 34 + o.z % 34).toBe(0);
+    s.shift(o.x - ORIGIN.x, o.z - ORIGIN.z); p.shift(o.x - ORIGIN.x, o.z - ORIGIN.z); Object.assign(ORIGIN, o); s.lift(); lay(1500);
+    expect(at(s.mesh as never, 'position', 0)).toEqual([1400, 30]); expect(at(s.mesh as never, 'position', 14)).toEqual([1501, 30]);
+    expect(at(p.mesh as never, 'iA', 0)).toEqual([1400, 30]); expect(at(p.mesh as never, 'iA', 1)).toEqual([1500, 30]); Object.assign(ORIGIN, { x: 0, z: 0 });
   });
   it('breaks the skid ribbon when a wheel lifts or teleports', () => {
     const s = new SkidMarks(50), segs = () => s.mesh.geometry.drawRange.count / 6;

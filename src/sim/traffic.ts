@@ -1,5 +1,6 @@
 /**
- * City traffic: a ring of cars that lives around the player and follows the road graph.
+ * Traffic: a ring of cars that lives around the player and follows the road graph. The ring is wide where roads are few, so that country roads
+ * have somebody coming the other way and nobody pops up on a straight.
  *
  * A car plans a short route of "legs". One leg = one lane of one edge plus the bezier through the junction
  * before it. Position on a leg is `u`: negative inside the junction curve, 0..L along the lane. Everything
@@ -7,8 +8,9 @@
  *
  * Decisions (following, right of way, route) run at 20 Hz, motion at the full sim rate.
  */
-import { CAR, Surface, type Emit, type GroundHit, type PlayerCar, type Quat, type RoadClass, type TrafficBody, type TrafficCar, type Wall, type WorldSim } from '../contracts';
+import { CAR, Surface, type Emit, type GroundHit, type PlayerCar, type Quat, type RoadClass, type RoadEdge, type TrafficBody, type TrafficCar, type Wall, type WorldSim } from '../contracts';
 import { clamp, dampAngle, lerp, mulberry32, quatFromYawNormal, quatIntegrate } from '../core/math';
+import { roadIndex, type RoadIndex } from './roadIndex';
 import { T } from './tuning';
 
 /** Math.hypot boxes every argument, which is garbage by the kilobyte when sixty cars move 120 times a second. */
@@ -23,7 +25,8 @@ export interface SimTrafficCar extends TrafficCar {
 /** Traffic knobs that are not worth a slider. */
 export const TRAFFIC = {
   pool: 220, base: 70,
-  spawnAhead: 230, spawnSide: 130, spawnMax: 450, despawn: 550, despawnBehind: 230,
+  /** metres in town; `reach` times as much where little traffic fits into that */ spawnAhead: 230, spawnSide: 130, spawnMax: 450, despawn: 550, despawnBehind: 230, maxReach: 2.1,
+  /** an oncoming car appears at least this many seconds before it meets the player */ meet: 2.6,
   accel: 3.4, brake: 4, headway: 1.0, standGap: 2.4, cornerG: 4.6, cornerBrake: 3,
   nearGap: 1.6, nearRel: 18, nearPlayer: 20, chainTime: 4,
   /** share of the player's speed lost: rear-ending / t-boning / head-on, for a light car */
@@ -44,6 +47,12 @@ const BODY_NAMES = Object.keys(BODIES) as TrafficBody[];
 const PAINTS = [0xe9e8e4, 0xe9e8e4, 0xc9ccce, 0xc9ccce, 0x9a9fa3, 0x6b7076, 0x6b7076, 0x3c4147, 0x3c4147, 0x8c8474, 0x5d6f7f, 0x47617a, 0x7c8b78, 0x2f6fb0, 0xb8433a, 0xd9a62e, 0x3f8f7a];
 const HEAVY_PAINTS = [0xe9e8e4, 0xe9e8e4, 0xc9ccce, 0x8c9aa3, 0xc58b4a, 0x5f7f9a];
 
+/**
+ * Traffic in open country relative to town, per metre of lane. `rise` > 1 keeps it thin until the streets really get closer, `least` = cars around on the loneliest road,
+ * gravel = how much more a gravel road counts than a paved one of its class. Set so that at 25 m/s somebody comes the other way every 20 to 30 s.
+ */
+const COUNTRY = { local: 0.02, freeway: 0.55, rise: 2, least: 4, gravel: 1.5 };
+
 /** Metres of lane per car if the area were saturated, and how attractive the road is when picking a route. */
 const CLASS: Record<RoadClass, { spacing: number; draw: number }> = {
   motorway: { spacing: 55, draw: 3 }, ramp: { spacing: 130, draw: 0.6 }, primary: { spacing: 70, draw: 2 }, secondary: { spacing: 85, draw: 1.5 },
@@ -51,6 +60,7 @@ const CLASS: Record<RoadClass, { spacing: number; draw: number }> = {
 };
 
 const LEGS = 6, CN = 14 /* curve samples */, TICK = 0.05, ENT = TRAFFIC.pool * (LEGS + 2);
+const SLOT = 60 /* metres of road per spawn slot */, PICKS = 8192, STUB = 250 /* no spawning this close to where a road beyond the county line stops */;
 
 interface Leg {
   e: number; dir: 1 | -1; lane: number; key: number; fromKey: number;
@@ -77,26 +87,32 @@ class Car implements SimTrafficCar {
   noHit = 0; passGap = 99; passed = false; approaching = false;
 }
 
-/** Per-edge data that never changes. */
-interface EdgeInfo { cum: Float32Array; tx: Float32Array; tz: Float32Array; vmax: Float32Array; L: number; setA: number; setB: number; fwd: number; bwd: number; key0: number }
+/** Per-edge data that never changes, made when a car first comes near the edge. `slots` = x,z of the places where cars may appear. */
+interface EdgeInfo { cum: Float32Array; tx: Float32Array; tz: Float32Array; vmax: Float32Array; L: number; setA: number; setB: number; fwd: number; bwd: number; key0: number; slots: Float32Array | null }
+const onStreet = (e: RoadEdge) => e.cls !== 'motorway' && e.cls !== 'ramp';
+const lanesOf = (e: RoadEdge) => (e.oneway ? Math.max(1, e.lanes) : Math.max(1, e.lanes >> 1));
 
 export class TrafficSystem {
   readonly cars: Car[] = Array.from({ length: TRAFFIC.pool }, () => new Car());
   /** driving cars, for a debug overlay */
   activeCount = 0;
 
-  private readonly info: EdgeInfo[];
-  private readonly nKeys: number;
+  private readonly infos: (EdgeInfo | undefined)[];
+  private readonly index: RoadIndex;
+  /** first lane key of every edge */
+  private readonly keys: Int32Array;
   private readonly rnd: () => number;
   /** directed edge (2e, 2e+1 for b→a) that only leads into a cul-de-sac */
   private readonly dead: Uint8Array;
-  // spawn slots: ~60 m pieces of directed edge
-  private slotE!: Int32Array; private slotDir!: Int8Array; private slotS!: Float32Array; private slotX!: Float32Array; private slotZ!: Float32Array; private slotW!: Float32Array;
-  private readonly pick: Int32Array; private readonly pickCum: Float64Array; private nPick = 0; private capacity = 0;
+  // places near the player where a car could appear, refreshed twice a second
+  private readonly pickE = new Int32Array(PICKS); private readonly pickDir = new Int8Array(PICKS); private readonly pickK = new Int16Array(PICKS); private readonly pickCum = new Float64Array(PICKS); private nPick = 0;
+  /** cars that fit in the ring at normal density */ private capacity = 0;
+  /** size of the ring relative to town */ private reach = 1;
+  /** cars on streets now, and how many there may be: those that a freeway close by has room for must not end up on the country road beside it */ private streets = 0; private room = 0;
   // who is where, rebuilt every decision tick: linked lists per lane and per junction
   private readonly laneHead: Int32Array; private readonly nodeHead: Int32Array;
-  private readonly eCar = new Int16Array(ENT); private readonly eU = new Float32Array(ENT); private readonly eNext = new Int32Array(ENT); private nEnt = 0;
-  private readonly jCar = new Int16Array(ENT); private readonly jLeg = new Int8Array(ENT); private readonly jNext = new Int32Array(ENT); private nJ = 0;
+  private readonly eCar = new Int16Array(ENT); private readonly eKey = new Int32Array(ENT); private readonly eU = new Float32Array(ENT); private readonly eNext = new Int32Array(ENT); private nEnt = 0;
+  private readonly jCar = new Int16Array(ENT); private readonly jNode = new Int32Array(ENT); private readonly jLeg = new Int8Array(ENT); private readonly jNext = new Int32Array(ENT); private nJ = 0;
 
   private started = false; private tick = 0; private pickAge = 99; private nextId = 1;
   private lastX = 0; private lastZ = 0;
@@ -108,33 +124,32 @@ export class TrafficSystem {
 
   constructor(private readonly world: WorldSim, seed = 1) {
     this.rnd = mulberry32(seed);
-    const g = world.graph; let key = 0;
-    this.info = g.edges.map(e => {
-      const n = e.pts.length / 3, cum = new Float32Array(n), tx = new Float32Array(n), tz = new Float32Array(n), vmax = new Float32Array(n);
-      for (let i = 1; i < n; i++) cum[i] = cum[i - 1] + hypot(e.pts[i * 3] - e.pts[i * 3 - 3], e.pts[i * 3 + 2] - e.pts[i * 3 - 1]);
-      for (let i = 0; i < n; i++) {
-        const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), dx = e.pts[b * 3] - e.pts[a * 3], dz = e.pts[b * 3 + 2] - e.pts[a * 3 + 2], l = hypot(dx, dz) || 1;
-        tx[i] = dx / l; tz[i] = dz / l;
-      }
-      // speed the bends allow, spread out so that braking for them is gentle from either side
-      for (let i = 0; i < n; i++) {
-        const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), d = (cum[b] - cum[a]) || 1;
-        const bend = Math.abs(Math.atan2(tx[a] * tz[b] - tz[a] * tx[b], tx[a] * tx[b] + tz[a] * tz[b])) / d;
-        vmax[i] = Math.max(5, Math.sqrt(TRAFFIC.cornerG / Math.max(bend, 1e-4)));
-      }
-      const spread = (i: number, j: number) => { vmax[i] = Math.min(vmax[i], Math.sqrt(vmax[j] ** 2 + 2 * TRAFFIC.cornerBrake * Math.abs(cum[i] - cum[j]))); };
-      for (let i = 1; i < n; i++) spread(i, i - 1);
-      for (let i = n - 2; i >= 0; i--) spread(i, i + 1);
-      const fwd = e.oneway ? Math.max(1, e.lanes) : Math.max(1, e.lanes >> 1), bwd = e.oneway ? 0 : fwd;
-      const k = key; key += fwd + bwd;
-      return { cum, tx, tz, vmax, L: cum[n - 1], setA: 0, setB: 0, fwd, bwd, key0: k };
-    });
-    this.nKeys = key;
-    g.edges.forEach((_, i) => { const I = this.info[i], a = this.setback(i, true), b = this.setback(i, false), k = Math.min(1, I.L * 0.84 / (a + b)); I.setA = a * k; I.setB = b * k; });
+    const g = world.graph, n = g.edges.length; let key = 0;
+    this.infos = new Array<EdgeInfo | undefined>(n); this.keys = new Int32Array(n); this.index = roadIndex(g);
+    for (let i = 0; i < n; i++) { this.keys[i] = key; key += lanesOf(g.edges[i]) * (g.edges[i].oneway ? 1 : 2); }
     this.dead = this.findDead();
-    this.laneHead = new Int32Array(key); this.nodeHead = new Int32Array(g.nodes.length);
-    this.buildSlots();
-    this.pick = new Int32Array(this.slotE.length); this.pickCum = new Float64Array(this.slotE.length);
+    this.laneHead = new Int32Array(key).fill(-1); this.nodeHead = new Int32Array(g.nodes.length).fill(-1);
+  }
+
+  private info(i: number) { return this.infos[i] ?? (this.infos[i] = this.study(i)); }
+  private study(i: number): EdgeInfo {
+    const e = this.world.graph.edges[i], n = e.pts.length / 3, cum = new Float32Array(n), tx = new Float32Array(n), tz = new Float32Array(n), vmax = new Float32Array(n);
+    for (let i = 1; i < n; i++) cum[i] = cum[i - 1] + hypot(e.pts[i * 3] - e.pts[i * 3 - 3], e.pts[i * 3 + 2] - e.pts[i * 3 - 1]);
+    for (let i = 0; i < n; i++) {
+      const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), dx = e.pts[b * 3] - e.pts[a * 3], dz = e.pts[b * 3 + 2] - e.pts[a * 3 + 2], l = hypot(dx, dz) || 1;
+      tx[i] = dx / l; tz[i] = dz / l;
+    }
+    // speed the bends allow, spread out so that braking for them is gentle from either side
+    for (let i = 0; i < n; i++) {
+      const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), d = (cum[b] - cum[a]) || 1;
+      const bend = Math.abs(Math.atan2(tx[a] * tz[b] - tz[a] * tx[b], tx[a] * tx[b] + tz[a] * tz[b])) / d;
+      vmax[i] = Math.max(5, Math.sqrt(TRAFFIC.cornerG / Math.max(bend, 1e-4)));
+    }
+    const spread = (i: number, j: number) => { vmax[i] = Math.min(vmax[i], Math.sqrt(vmax[j] ** 2 + 2 * TRAFFIC.cornerBrake * Math.abs(cum[i] - cum[j]))); };
+    for (let i = 1; i < n; i++) spread(i, i - 1);
+    for (let i = n - 2; i >= 0; i--) spread(i, i + 1);
+    const L = cum[n - 1], a = this.setback(i, true), b = this.setback(i, false), k = Math.min(1, L * 0.84 / (a + b)), fwd = lanesOf(e);
+    return { cum, tx, tz, vmax, L, setA: a * k, setB: b * k, fwd, bwd: e.oneway ? 0 : fwd, key0: this.keys[i], slots: null };
   }
 
   // ───────────────────────────── Graph helpers ─────────────────────────────
@@ -151,57 +166,54 @@ export class TrafficSystem {
       if (nd.edges.length === 2) { s = Math.max(s, 5 + ho * (1 + cos)); continue; }
       s = Math.max(s, Math.min(26, (eo.width / 2 + Math.max(0, cos) * ho) / Math.max(sin, 0.2) + 5.5));
     }
-    if (e.speed > 18) s = Math.max(s, e.speed * 0.95); // fast roads: spread any lane shift over about two seconds
+    if (e.cls === 'motorway' || e.cls === 'ramp' && e.speed > 18) s = Math.max(s, e.speed * 0.95); // fast roads: spread any lane shift over about two seconds
     return s;
   }
   /** Direction leaving the node along the edge, averaged over the first few metres. */
   private outDir(ei: number, fromA: boolean): [number, number] {
-    const e = this.world.graph.edges[ei], I = this.info[ei], n = I.cum.length; let k = 1;
-    if (fromA) while (k < n - 1 && I.cum[k] < 12) k++; else while (k < n - 1 && I.L - I.cum[n - 1 - k] < 12) k++;
-    const a = fromA ? 0 : n - 1, b = fromA ? k : n - 1 - k, dx = e.pts[b * 3] - e.pts[a * 3], dz = e.pts[b * 3 + 2] - e.pts[a * 3 + 2], l = hypot(dx, dz) || 1;
+    const P = this.world.graph.edges[ei].pts, n = P.length, a = fromA ? 0 : n - 3, d = fromA ? 3 : -3; let b = a + d;
+    for (let l = 0; b > 0 && b < n - 3 && (l += hypot(P[b] - P[b - d], P[b + 2] - P[b - d + 2])) < 12;) b += d;
+    const dx = P[b] - P[a], dz = P[b + 2] - P[a + 2], l = hypot(dx, dz) || 1;
     return [dx / l, dz / l];
   }
   private endNode(e: number, dir: number) { const E = this.world.graph.edges[e]; return dir > 0 ? E.b : E.a; }
   /** The road leaves the map here, as opposed to a cul-de-sac. */
   private isExit(e: number, dir: number) {
-    const E = this.world.graph.edges[e], n = this.world.graph.nodes[this.endNode(e, dir)], b = this.world.bounds;
-    return E.oneway || E.cls === 'motorway' || E.cls === 'ramp' || Math.min(n.x - b.minX, b.maxX - n.x, n.z - b.minZ, b.maxZ - n.z) < 70;
+    const E = this.world.graph.edges[e], n = this.world.graph.nodes[this.endNode(e, dir)];
+    return E.oneway || E.cls === 'motorway' || E.cls === 'ramp' || this.world.edgeDistance(n.x, n.z) < 70;
   }
   private findDead() {
-    const g = this.world.graph, dead = new Uint8Array(g.edges.length * 2);
-    for (let changed = true; changed;) {
-      changed = false;
-      for (let d = 0; d < dead.length; d++) {
-        const e = d >> 1, dir = d & 1 ? -1 : 1; if (dead[d] || (dir < 0 && g.edges[e].oneway)) continue;
-        let alive = false, any = false; const nd = this.endNode(e, dir);
-        for (const o of g.nodes[nd].edges) {
-          if (o === e) continue; const E = g.edges[o], od = E.a === nd ? 1 : -1; if (od < 0 && E.oneway) continue;
-          any = true; if (!dead[o * 2 + (od < 0 ? 1 : 0)]) { alive = true; break; }
-        }
-        if (!alive && (any || !this.isExit(e, dir))) { dead[d] = 1; changed = true; }
+    const g = this.world.graph, dead = new Uint8Array(g.edges.length * 2), todo: number[] = [];
+    const check = (d: number) => {
+      const e = d >> 1, dir = d & 1 ? -1 : 1; if (dead[d] || (dir < 0 && g.edges[e].oneway)) return;
+      let any = false; const nd = this.endNode(e, dir);
+      for (const o of g.nodes[nd].edges) {
+        if (o === e) continue; const E = g.edges[o], od = E.a === nd ? 1 : -1; if (od < 0 && E.oneway) continue;
+        any = true; if (!dead[o * 2 + (od < 0 ? 1 : 0)]) return;
       }
-    }
+      if (any || !this.isExit(e, dir)) { dead[d] = 1; todo.push(d); }
+    };
+    for (let d = 0; d < dead.length; d++) check(d);
+    // Every arc found dead may take the ones that lead to it along.
+    for (let d; (d = todo.pop()) !== undefined;) { const nd = this.endNode(d >> 1, d & 1 ? 1 : -1); for (const o of g.nodes[nd].edges) { if (g.edges[o].b === nd) check(o * 2); if (g.edges[o].a === nd) check(o * 2 + 1); } }
     return dead;
   }
-  private buildSlots() {
-    const E: number[] = [], D: number[] = [], S: number[] = [], X: number[] = [], Z: number[] = [], W: number[] = [];
-    this.world.graph.edges.forEach((e, i) => {
-      const I = this.info[i], n = Math.max(1, Math.round(I.L / 60)); if (I.L < 25) return;
-      for (const dir of [1, -1]) {
-        const lanes = dir > 0 ? I.fwd : I.bwd; if (!lanes || this.dead[i * 2 + (dir < 0 ? 1 : 0)]) continue;
-        for (let k = 0; k < n; k++) {
-          const s = (k + 0.5) / n * I.L; this.at(i, 1, 0, s);
-          E.push(i); D.push(dir); S.push(s); X.push(this.p.x); Z.push(this.p.z); W.push(I.L / n * lanes / CLASS[e.cls].spacing);
-        }
-      }
-    });
-    this.slotE = Int32Array.from(E); this.slotDir = Int8Array.from(D); this.slotS = Float32Array.from(S); this.slotX = Float32Array.from(X); this.slotZ = Float32Array.from(Z); this.slotW = Float32Array.from(W);
+  /** Where cars may appear on an edge: every ~60 m, unless it is too short or beyond the county line and about to end. */
+  private slots(i: number) {
+    const I = this.info(i); if (I.slots) return I.slots;
+    const g = this.world.graph, e = g.edges[i], n = I.L < 25 ? 0 : Math.max(1, Math.round(I.L / SLOT)), out = I.slots = new Float32Array(n * 2);
+    const stubA = e.outside && g.nodes[e.a].edges.length < 2, stubB = e.outside && g.nodes[e.b].edges.length < 2;
+    for (let k = 0; k < n; k++) {
+      const s = (k + 0.5) / n * I.L, off = (stubA && s < STUB) || (stubB && I.L - s < STUB); this.at(i, 1, 0, s);
+      out[k * 2] = off ? NaN : this.p.x; out[k * 2 + 1] = this.p.z;
+    }
+    return out;
   }
 
   private vProfile = 0;
   /** Pose on an edge, `s` metres along the travel direction, `off` metres right of the centreline. Writes this.p. */
   private at(e: number, dir: number, off: number, s: number) {
-    const I = this.info[e], P = this.world.graph.edges[e].pts, n = I.cum.length, p = this.p, sa = clamp(dir > 0 ? s : I.L - s, 0, I.L);
+    const I = this.info(e), P = this.world.graph.edges[e].pts, n = I.cum.length, p = this.p, sa = clamp(dir > 0 ? s : I.L - s, 0, I.L);
     let i = Math.min(n - 2, (sa / I.L * (n - 1)) | 0);
     while (i > 0 && I.cum[i] > sa) i--; while (i < n - 2 && I.cum[i + 1] < sa) i++;
     const t = (sa - I.cum[i]) / ((I.cum[i + 1] - I.cum[i]) || 1), a = i * 3;
@@ -212,7 +224,7 @@ export class TrafficSystem {
   }
 
   private setLeg(l: Leg, e: number, dir: 1 | -1, lane: number) {
-    const E = this.world.graph.edges[e], I = this.info[e], lw = E.width / Math.max(E.lanes, E.oneway ? 1 : 2);
+    const E = this.world.graph.edges[e], I = this.info(e), lw = E.width / Math.max(E.lanes, E.oneway ? 1 : 2);
     l.e = e; l.dir = dir; l.lane = lane; l.key = I.key0 + (dir < 0 ? I.fwd : 0) + lane;
     l.off = E.width / 2 - lw * (lane + 0.5);          // lane 0 is the kerb lane
     l.s0 = dir > 0 ? I.setA : I.setB; l.L = I.L - I.setA - I.setB; l.v = E.speed; l.node = dir > 0 ? E.a : E.b;
@@ -220,7 +232,7 @@ export class TrafficSystem {
 
   /** Chooses the road after leg `l` and builds the curve into it. Returns false where the road ends. */
   private planNext(l: Leg, o: Leg): boolean {
-    const g = this.world.graph, nd = this.endNode(l.e, l.dir), I = this.info[l.e], nLanes = l.dir > 0 ? I.fwd : I.bwd;
+    const g = this.world.graph, nd = this.endNode(l.e, l.dir), I = this.info(l.e), nLanes = l.dir > 0 ? I.fwd : I.bwd;
     this.at(l.e, l.dir, l.off, l.s0 + l.L); const x0 = this.p.x, y0 = this.p.y, z0 = this.p.z, fx = this.p.fx, fz = this.p.fz;
     const back = this.outDir(l.e, l.dir < 0), ix = -back[0], iz = -back[1];
     let bestE = -1, bestDir: 1 | -1 = 1, bestA = 0, sum = 0;
@@ -245,7 +257,7 @@ export class TrafficSystem {
       if (this.rnd() * sum <= w) { bestE = c; bestDir = dir; bestA = ang; }
     }
     if (bestE < 0) { if (this.isExit(l.e, l.dir)) return false; bestE = l.e; bestDir = -l.dir as 1 | -1; bestA = Math.PI; } // turn round
-    const J = this.info[bestE], m = bestDir > 0 ? J.fwd : J.bwd; let lane = bestA > 0 ? m - 1 : 0;
+    const J = this.info(bestE), m = bestDir > 0 ? J.fwd : J.bwd; let lane = bestA > 0 ? m - 1 : 0;
     if (Math.abs(bestA) < 0.6) {                      // carry straight on: whichever lane lines up
       let bd = 1e9;
       for (let k = 0; k < m; k++) { this.setLeg(o, bestE, bestDir, k); this.at(bestE, bestDir, o.off, o.s0); const lat = Math.abs((this.p.x - x0) * -fz + (this.p.z - z0) * fx); if (lat < bd) { bd = lat; lane = k; } }
@@ -282,7 +294,8 @@ export class TrafficSystem {
   reset(player: PlayerCar) {
     for (const c of this.cars) c.active = false;
     const s = player.state; this.started = true; this.chain = 0; this.chainLeft = 0; this.tick = 0; this.lastX = s.pos.x; this.lastZ = s.pos.z;
-    this.refreshPick(player); this.buildLists();
+    for (let k = 0, was = 0; k < 12 && was !== this.reach; k++) { was = this.reach; this.refreshPick(player); }
+    this.buildLists(); this.streets = 0;
     const want = this.target(); let have = 0;
     for (let i = 0; i < want * 8 && have < want; i++) if (this.trySpawn(player, 75, 95, false)) have++;
     this.activeCount = have;
@@ -308,39 +321,51 @@ export class TrafficSystem {
 
   // ───────────────────────────── Population ─────────────────────────────
 
-  private target() { return Math.min(TRAFFIC.pool, Math.round(TRAFFIC.base * T.trafficDensity), Math.ceil(this.capacity * T.trafficDensity)); }
+  private target() { return Math.min(TRAFFIC.pool, Math.round(TRAFFIC.base * T.trafficDensity), Math.ceil(Math.max(this.capacity, this.nPick ? COUNTRY.least : 0) * T.trafficDensity)); }
 
   private refreshPick(player: PlayerCar) {
     const s = player.state, x = s.pos.x, z = s.pos.z, sp = s.speed, hx = sp > 6 ? s.vel.x / sp : -Math.sin(s.yaw), hz = sp > 6 ? s.vel.z / sp : -Math.cos(s.yaw), bias = clamp(sp / 30, 0, 1);
-    let n = 0, cum = 0, cap = 0; const R = TRAFFIC.spawnMax + 20;
-    for (let i = 0; i < this.slotX.length; i++) {
-      const dx = this.slotX[i] - x, dz = this.slotZ[i] - z, d2 = dx * dx + dz * dz; if (d2 > R * R) continue;
-      let w = this.slotW[i]; cap += w;
-      const d = Math.sqrt(d2) || 1, cos = (dx * hx + dz * hz) / d, lat = Math.abs(dx * -hz + dz * hx);
-      // Cars are worth most where the player is going to be.
-      w *= lerp(1, (cos > 0.7 ? 3 : cos > 0 ? 1 : 0.25) * (cos > 0 && lat < 30 ? 2.5 : 1), bias);
-      this.pick[n] = i; this.pickCum[n++] = cum += w;
-    }
-    this.nPick = n; this.capacity = cap; this.pickAge = 0;
+    const R = TRAFFIC.spawnMax * this.reach + 20, R2 = R * R, E = this.world.graph.edges; let n = 0, cum = 0, local = 0, through = 0, metres = 0;
+    this.index.query(x - R, z - R, x + R, z + R, i => {
+      const at = this.slots(i), m = at.length / 2; if (!m) return;
+      const e = E[i], I = this.info(i), fast = !onStreet(e), w0 = I.L / m / CLASS[e.cls].spacing * (e.unpaved ? COUNTRY.gravel : 1);
+      for (let k = 0; k < m; k++) {
+        const dx = at[k * 2] - x, dz = at[k * 2 + 1] - z, d2 = dx * dx + dz * dz; if (!(d2 <= R2)) continue;
+        const d = Math.sqrt(d2) || 1, cos = (dx * hx + dz * hz) / d, lat = Math.abs(dx * -hz + dz * hx); if (!fast) metres += I.L / m;
+        // Cars are worth most where the player is going to be.
+        const bonus = lerp(1, (cos > 0.7 ? 3 : cos > 0 ? 1 : 0.25) * (cos > 0 && lat < 30 ? 2.5 : 1), bias);
+        for (let dir = 1; dir >= -1; dir -= 2) {
+          const w = w0 * (dir > 0 ? I.fwd : I.bwd); if (!w || this.dead[i * 2 + (dir < 0 ? 1 : 0)] || n >= PICKS) continue;
+          if (fast) through += w; else local += w;
+          this.pickE[n] = i; this.pickDir[n] = dir; this.pickK[n] = k; this.pickCum[n++] = cum += w * bonus;
+        }
+      }
+    });
+    // Km of road per km2 tells town (15) from country (2): the same lane carries a tenth of the cars out there, and a freeway half.
+    const town = clamp((metres / (Math.PI * R2) * 1000 - 1) / 8, 0, 1);
+    this.nPick = n; local *= lerp(COUNTRY.local, 1, town ** COUNTRY.rise); this.capacity = local + through * lerp(COUNTRY.freeway, 1, town); this.room = Math.max(local, COUNTRY.least); this.pickAge = 0;
+    this.reach = clamp(this.reach * (this.capacity < TRAFFIC.base * 0.7 ? 1.12 : this.capacity > TRAFFIC.base * 1.3 ? 0.9 : 1), 1, TRAFFIC.maxReach);
   }
 
   private trySpawn(player: PlayerCar, minSide: number, minAhead: number, fadeIn: boolean): boolean {
     if (!this.nPick) return false;
     const s = player.state, r = this.rnd() * this.pickCum[this.nPick - 1]; let lo = 0, hi = this.nPick - 1;
     while (lo < hi) { const m = (lo + hi) >> 1; if (this.pickCum[m] < r) lo = m + 1; else hi = m; }
-    const k = this.pick[lo], e = this.slotE[k], dir = this.slotDir[k] as 1 | -1, I = this.info[e], E = this.world.graph.edges[e];
+    const e = this.pickE[lo], dir = this.pickDir[lo] as 1 | -1, I = this.info(e), E = this.world.graph.edges[e], sFwd = (this.pickK[lo] + 0.5) / (I.slots!.length / 2) * I.L;
+    const street = onStreet(E); if (street && this.streets >= this.room * T.trafficDensity) return false;
     const c = this.cars.find(c => !c.active); if (!c) return false;
     const lanes = dir > 0 ? I.fwd : I.bwd, l = c.legs[0]; this.setLeg(l, e, dir, Math.min(lanes - 1, (this.rnd() * lanes) | 0));
     let body: TrafficBody = 'sedan', w = this.rnd() * 100;
     for (const b of BODY_NAMES) { if (w < BODIES[b].weight) { body = b; break; } w -= BODIES[b].weight; }
     if ((body === 'bus' && E.cls !== 'primary' && E.cls !== 'secondary') || (body === 'truck' && (E.cls === 'residential' || E.cls === 'service'))) body = 'sedan';
-    const B = BODIES[body], sTravel = dir > 0 ? this.slotS[k] : I.L - this.slotS[k], u = sTravel + (this.rnd() - 0.5) * 50 - l.s0;
+    const B = BODIES[body], sTravel = dir > 0 ? sFwd : I.L - sFwd, u = sTravel + (this.rnd() - 0.5) * 50 - l.s0;
     if (u < B.hl + 1.1 || u > l.L - B.hl) return false;
     this.at(e, dir, l.off, l.s0 + u); const x = this.p.x, z = this.p.z, dx = x - s.pos.x, dz = z - s.pos.z, d = hypot(dx, dz);
     const sp = s.speed, ahead = sp > 6 ? (dx * s.vel.x + dz * s.vel.z) / (d * sp) : -(dx * Math.sin(s.yaw) + dz * Math.cos(s.yaw)) / d;
-    if (d > TRAFFIC.spawnMax || d < (ahead > 0.2 ? minAhead : minSide)) return false;
+    if (d > TRAFFIC.spawnMax * this.reach || d < (ahead > 0.2 ? Math.max(minAhead, fadeIn ? (sp + l.v) * TRAFFIC.meet : 0) : minSide) || !this.world.loaded(x, z, 10)) return false;
     const vf = 0.92 + this.rnd() * 0.16 + (lanes > 1 ? (l.lane / (lanes - 1) - 0.5) * 0.14 : 0), v = Math.min(l.v * vf * T.trafficSpeed, this.vProfile, Math.sqrt(16 + 2 * TRAFFIC.cornerBrake * (l.L - u)));
     for (const o of this.cars) if (o.active) { const q = hypot(o.x - x, o.z - z); if (q < 14 || (q < 14 + v * 1.4 && o.mode === 'drive' && o.legs[0].key === l.key)) return false; }
+    if (street) this.streets++;
     c.active = true; c.mode = 'drive'; c.id = this.nextId++; c.body = body; c.halfWidth = B.hw; c.halfLength = B.hl; c.height = B.h; c.heavy = B.heavy;
     const paints = B.heavy > 0.5 ? HEAVY_PAINTS : PAINTS; c.color = paints[(this.rnd() * paints.length) | 0];
     c.n = 1; c.u = u; l.claimed = true; l.tl = 0; l.fromKey = -1; c.prevKey = -1; c.ended = false; c.vf = vf; c.speed = v; c.acc = 0; c.wait = 0; c.stuck = 0; c.braking = false; c.brakeHold = 0; c.leaving = false;
@@ -350,29 +375,31 @@ export class TrafficSystem {
   }
 
   private populate(player: PlayerCar, dt: number) {
-    const s = player.state, sp = s.speed, hx = sp > 6 ? s.vel.x / sp : -Math.sin(s.yaw), hz = sp > 6 ? s.vel.z / sp : -Math.cos(s.yaw), want = this.target(); let n = 0, spare: Car | null = null, spareD = 0;
+    const s = player.state, sp = s.speed, hx = sp > 6 ? s.vel.x / sp : -Math.sin(s.yaw), hz = sp > 6 ? s.vel.z / sp : -Math.cos(s.yaw), want = this.target(), E = this.world.graph.edges; let n = 0, spare: Car | null = null, spareD = 0; this.streets = 0;
     for (const c of this.cars) {
       if (!c.active) continue;
       const dx = c.x - s.pos.x, dz = c.z - s.pos.z, d = hypot(dx, dz), ahead = (dx * hx + dz * hz) / (d || 1);
       if (c.mode === 'drive') {
-        if (d > TRAFFIC.despawn || (ahead < -0.3 && d > TRAFFIC.despawnBehind && sp > 15)) { c.active = false; continue; }
+        if (d > TRAFFIC.despawn * this.reach || (ahead < -0.3 && d > TRAFFIC.despawnBehind * Math.min(this.reach, 1.5) && sp > 15) || !this.world.loaded(c.x, c.z, 10)) { c.active = false; continue; }
         c.stuck = c.speed < 0.3 ? c.stuck + dt : 0;
         // Nothing may block a street for good. Out of sight it just goes, in sight it fades after a long wait.
         if (c.stuck > 10 && (d > 160 || (ahead < 0 && d > 60))) { c.active = false; continue; }
         if (c.stuck > 30 && d > 40) c.leaving = true;
-        if (!c.leaving) { n++; if (d > spareD) { spareD = d; spare = c; } }
+        if (!c.leaving) { n++; if (onStreet(E[c.legs[0].e])) this.streets++; if (d > spareD) { spareD = d; spare = c; } }
       }
     }
     this.activeCount = n;
     if (n > want + 1 && spare) spare.leaving = true;
     if ((this.pickAge += dt) > 0.4) this.refreshPick(player);
-    for (let i = 0; i < 14 && n < want; i++) if (this.trySpawn(player, TRAFFIC.spawnSide, TRAFFIC.spawnAhead, true)) n++;
+    for (let i = 0; i < 14 && n < want; i++) if (this.trySpawn(player, TRAFFIC.spawnSide * this.reach, TRAFFIC.spawnAhead * this.reach, true)) n++;
   }
 
   // ───────────────────────────── Decisions, 20 Hz ─────────────────────────────
 
   private buildLists() {
-    this.laneHead.fill(-1); this.nodeHead.fill(-1); this.nEnt = 0; this.nJ = 0;
+    for (let n = 0; n < this.nEnt; n++) this.laneHead[this.eKey[n]] = -1;
+    for (let n = 0; n < this.nJ; n++) this.nodeHead[this.jNode[n]] = -1;
+    this.nEnt = 0; this.nJ = 0;
     for (let i = 0; i < this.cars.length; i++) {
       const c = this.cars[i]; if (!c.active || c.mode !== 'drive') continue;
       let u = c.u;
@@ -388,8 +415,8 @@ export class TrafficSystem {
       if (c.prevKey >= 0 && c.u < c.halfLength) this.addLane(c.prevKey, i, c.prevL + c.legs[0].tl + c.u);
     }
   }
-  private addLane(key: number, car: number, u: number) { const n = this.nEnt; if (n >= ENT) return; this.eCar[n] = car; this.eU[n] = u; this.eNext[n] = this.laneHead[key]; this.laneHead[key] = n; this.nEnt++; }
-  private addNode(node: number, car: number, leg: number) { const n = this.nJ; if (n >= ENT) return; this.jCar[n] = car; this.jLeg[n] = leg; this.jNext[n] = this.nodeHead[node]; this.nodeHead[node] = n; this.nJ++; }
+  private addLane(key: number, car: number, u: number) { const n = this.nEnt; if (n >= ENT) return; this.eCar[n] = car; this.eKey[n] = key; this.eU[n] = u; this.eNext[n] = this.laneHead[key]; this.laneHead[key] = n; this.nEnt++; }
+  private addNode(node: number, car: number, leg: number) { const n = this.nJ; if (n >= ENT) return; this.jCar[n] = car; this.jNode[n] = node; this.jLeg[n] = leg; this.jNext[n] = this.nodeHead[node]; this.nodeHead[node] = n; this.nJ++; }
 
   private leadGap = 0; private leadV = 0; private leadEnt = -1;
   /** Next car in front of position u on this lane. */
@@ -448,7 +475,7 @@ export class TrafficSystem {
       v0 *= c.vf * T.trafficSpeed;
       if (u >= 0) { this.at(l0.e, l0.dir, 0, l0.s0 + u); v0 = Math.min(v0, this.vProfile); } else v0 = Math.min(v0, l0.vt);
       let acc = 9, u2 = u;
-      for (let k = 1; k < c.n; k++) { const d = c.legs[k - 1].L - u2; if (d > 90) break; v0 = Math.min(v0, Math.sqrt(c.legs[k].vt ** 2 + 2 * TRAFFIC.cornerBrake * Math.max(0, d))); u2 -= c.legs[k - 1].L + c.legs[k].tl; }
+      for (let k = 1; k < c.n; k++) { const d = c.legs[k - 1].L - u2; if (d > 90 && d > v * v / 5) break; v0 = Math.min(v0, Math.sqrt(c.legs[k].vt ** 2 + 2 * TRAFFIC.cornerBrake * Math.max(0, d))); u2 -= c.legs[k - 1].L + c.legs[k].tl; }
       acc = v > v0 ? Math.max(-7, (v0 - v) * 3) : TRAFFIC.accel * (1 - (v / Math.max(v0, 0.1)) ** 4);
       // Cars in front, along the route as far as we have right of way.
       const look = 20 + v * 5; let blocked = false; c.wait = Math.max(0, c.wait);

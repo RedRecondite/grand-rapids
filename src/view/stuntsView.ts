@@ -20,13 +20,13 @@ const INSTANCED_DEPTH = new THREE.MeshDepthMaterial();
 
 export class StuntsView {
   readonly group = new THREE.Group();
-  private rampMesh?: THREE.Mesh;
+  private rampMesh?: THREE.Mesh; private posts?: THREE.InstancedMesh;
   private markers?: THREE.InstancedMesh; private markerY: number[] = [];
   private planks?: Debris; private plankOwner: number[] = [];   // first plank of each gate, plus the end
   private panels?: THREE.InstancedMesh; private shards?: Debris;
   private uvRect?: THREE.InstancedBufferAttribute; private nextBurst = 0;
   private gateWas: boolean[] = []; private boardWas: boolean[] = [];
-  private built = 0; private lastTime = 0; private backlog = 0; private clock = 0;
+  private built = 0; private settled = -1; private lastTime = 0; private backlog = 0; private clock = 0;
   private readonly rnd = mulberry32(99);
 
   constructor(private readonly layout: StuntLayout) { this.group.name = 'stunts'; }
@@ -37,6 +37,7 @@ export class StuntsView {
   update(frame: Frame, sys: StuntSystem): void {
     // Shards are drawn (shrunk to nothing) on the first frame: compiling their shader when the first billboard breaks would stutter.
     if (!this.built) this.build(sys); else if (this.built === 1) { this.built = 2; this.shards?.settle(); }
+    if (this.settled !== sys.settled) this.place(sys);
     // Follow sim time (so hit-stop and slow motion apply) but paced by the frame, which hides the 120 Hz steps.
     this.backlog = clamp(this.backlog + frame.time - this.lastTime, 0, 0.1); this.lastTime = frame.time;
     const dt = Math.min(frame.dt, this.backlog); this.backlog -= dt; this.clock += dt;
@@ -56,38 +57,27 @@ export class StuntsView {
 
   // ── building ──
 
-  // Needs the ground heights, which only the system knows, hence not in the constructor.
   private build(sys: StuntSystem) {
     this.built = 1;
     const { ramps, gates, billboards } = this.layout;
     if (ramps.length) {
-      this.rampMesh = new THREE.Mesh(rampGeometry(sys.world.ramps), new THREE.MeshLambertMaterial({ map: rampTexture(), vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 }));
+      this.rampMesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshLambertMaterial({ map: rampTexture(), vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 }));
       this.rampMesh.castShadow = this.rampMesh.receiveShadow = true; this.rampMesh.renderOrder = 1;
       this.markers = new THREE.InstancedMesh(markerGeometry(), new THREE.MeshBasicMaterial({ color: PAL.ramp, vertexColors: true, transparent: true, opacity: 0.82, depthWrite: false, fog: false, side: THREE.DoubleSide }), ramps.length);
-      this.markerY = sys.world.ramps.map(r => r.surface(r.def.x + r.fx * r.def.length * 0.99, r.def.z + r.fz * r.def.length * 0.99, hit));
       this.markers.frustumCulled = false; this.markers.renderOrder = 5;
       this.group.add(this.rampMesh, this.markers);
     }
-    const posts: THREE.Matrix4[] = [];
     if (gates.length) {
       const counts = gates.map(g => Math.max(2, Math.round(g.width / PLANK_LEN)) * PLANK_ROWS);
       this.plankOwner = [0]; for (const c of counts) this.plankOwner.push(this.plankOwner[this.plankOwner.length - 1] + c);
       const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), lit(stripeTexture(), 0.3), this.plankOwner[gates.length]);
-      this.planks = new Debris(mesh, 0.12); this.group.add(mesh);
-      gates.forEach((g, i) => {
-        this.standGate(i, sys); this.gateWas.push(false);
-        for (const s of [-1, 1]) posts.push(postMatrix(g, s * (g.width / 2 + 0.1), sys.gateY[i], GATE_HEIGHT + 0.15, 0.2, 0));
-      });
+      this.planks = new Debris(mesh, 0.12); this.group.add(mesh); this.gateWas = gates.map(() => false);
     }
     if (billboards.length) {
       const tex = boardTexture(), geo = new THREE.BoxGeometry(1, 1, 1), face = lit(tex, 0.4);
       // edges use a sliver of the red border, so one material and one draw call do for all six sides
       const uv = geo.getAttribute('uv') as THREE.BufferAttribute; for (let v = 0; v < 16; v++) uv.setXY(v, 0.004, 0.5);
-      this.panels = new THREE.InstancedMesh(geo, face, billboards.length); this.panels.castShadow = true; this.panels.customDepthMaterial = INSTANCED_DEPTH;
-      billboards.forEach((b, i) => {
-        this.boardWas.push(false); this.panels!.setMatrixAt(i, this.panelMatrix(i, sys));
-        for (const s of [-1, 1]) posts.push(postMatrix(b, s * (b.width / 2 + 0.14), sys.billboardY[i], b.bottom + b.height + 0.3, 0.28, 0));
-      });
+      this.panels = new THREE.InstancedMesh(geo, face, billboards.length); this.panels.castShadow = true; this.panels.customDepthMaterial = INSTANCED_DEPTH; this.boardWas = billboards.map(() => false);
       const shardMat = lit(tex, 0.4); shardMat.side = THREE.DoubleSide;
       shardMat.onBeforeCompile = s => { s.vertexShader = 'attribute vec4 uvRect;\n' + s.vertexShader.replace('#include <uv_vertex>', '#include <uv_vertex>\n vMapUv = vEmissiveMapUv = uvRect.xy + uvRect.zw * uv;'); };
       const mesh = new THREE.InstancedMesh(shardGeometry(), shardMat, SHARDS * SHARD_BURSTS);
@@ -95,10 +85,25 @@ export class StuntsView {
       this.shards = new Debris(mesh, 0.05, true);
       this.group.add(this.panels, mesh);
     }
-    if (posts.length) {
-      const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), new THREE.MeshLambertMaterial({ color: 0x5b5f66 }), posts.length);
-      posts.forEach((m, i) => mesh.setMatrixAt(i, m)); mesh.castShadow = true; mesh.customDepthMaterial = INSTANCED_DEPTH; this.group.add(mesh);
+    if (gates.length + billboards.length) {
+      this.posts = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), new THREE.MeshLambertMaterial({ color: 0x5b5f66 }), (gates.length + billboards.length) * 2);
+      this.posts.castShadow = true; this.posts.customDepthMaterial = INSTANCED_DEPTH; this.group.add(this.posts);
     }
+    this.place(sys);
+  }
+
+  /** Puts everything at the height of its ground, which only the system knows. Again whenever more ground has been loaded. */
+  private place(sys: StuntSystem) {
+    this.settled = sys.settled;
+    const { ramps, gates, billboards } = this.layout;
+    if (ramps.length) {
+      this.rampMesh!.geometry.dispose(); this.rampMesh!.geometry = rampGeometry(sys.world.ramps.filter(r => r.ready));
+      this.markerY = sys.world.ramps.map(r => r.surface(r.def.x + r.fx * r.def.length * 0.99, r.def.z + r.fz * r.def.length * 0.99, hit));
+    }
+    let n = 0; const post = (d: { x: number; z: number; yaw: number; width: number }, out: number, y: number, h: number, w: number) => { for (const s of [-1, 1]) this.posts!.setMatrixAt(n++, postMatrix(d, s * (d.width / 2 + out), y, h, w, 0)); };
+    gates.forEach((g, i) => { if (!this.gateWas[i]) this.standGate(i, sys); post(g, 0.1, sys.gateY[i], GATE_HEIGHT + 0.15, 0.2); });
+    billboards.forEach((b, i) => { if (!this.boardWas[i]) this.panels!.setMatrixAt(i, this.panelMatrix(i, sys)); post(b, 0.14, sys.billboardY[i], b.bottom + b.height + 0.3, 0.28); });
+    for (const m of [this.posts, this.panels]) if (m) { m.instanceMatrix.needsUpdate = true; m.computeBoundingSphere(); }
   }
 
   private panelMatrix(i: number, sys: StuntSystem) {

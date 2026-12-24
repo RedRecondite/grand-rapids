@@ -5,13 +5,13 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from common import *
 
-OPEN = 21.0        # a deck reaches at least this far past the edge of the road below (terrain needs room to climb)
-SEAT = 7.0         # the first metres of a deck lie on the ground
+OPEN = 29.0        # a deck reaches at least this far past the edge of the road below (terrain needs room to climb)
+SEAT = 15.0        # the first metres of a deck lie on the ground: two slices, so that the terrain falling away behind them cannot tilt the corner under the very end
 
 
-def allow(gap):
-    """Height difference two ground-level roads may have for the room between their edges, on a 6 m terrain grid."""
-    return .12 + .36 * np.maximum(0, gap - 3.0)
+def allow(gap, reach=6.0):
+    """Height difference two ground-level roads may have for the room between their edges, on a 6 m terrain grid. reach = Pairs.reach(): where a triangle is longer, less."""
+    return .12 + .36 * np.maximum(0, gap - 3.0 - 1.2 * (reach - 6))
 
 
 def quads(net, segs, extra=0.0, lo=None, hi=None):
@@ -22,8 +22,8 @@ def quads(net, segs, extra=0.0, lo=None, hi=None):
     return shapely.convex_hull(shapely.multipoints(shapely.points(p)))
 
 
-def flag_decks(net, P, rel, forced, h):
-    """Per slice: does it run on a deck? Starts from OSM bridges, grows until every opening, junction and merge is consistent."""
+def flag_decks(net, P, rel, forced, h, du):
+    """Per slice: does it run on a deck? Starts from OSM bridges, grows until every opening, junction and merge is consistent. h, du = height of the road and of the ground per unknown."""
     ns = len(net.sa); ua, ub = net.u[net.sa], net.u[net.sb]; deck = net.sbr.copy(); deck |= forced
     # reach over whatever passes underneath
     m = rel == 1; keys = set(zip(P.i[m].tolist(), net.seid[P.j[m]].tolist())); up = np.unique(P.i[m])
@@ -36,14 +36,20 @@ def flag_decks(net, P, rel, forced, h):
     deck |= esd[net.sa] | esd[net.sb]
     par = (rel == 0) & (P.gap() < 1.0) & (np.abs(P.dot) > .8) & (P.over < 1)
     pi, pj = P.i[par], P.j[par]; nodeseg = lambda n: [(net.edges[i].s0 - i + (0 if s else net.edges[i].n - 1), i, s) for i, s in net.nodeedges[n]]
-    # ends grow by one seat length beyond the OSM bridge
-    base = deck.copy(); dist = _dist(net, np.unique(np.r_[ua[deck], ub[deck]])); deck |= np.minimum(dist[ua], dist[ub]) < .5; deck |= np.maximum(dist[ua], dist[ub]) < 11
+    # ends grow by a seat length beyond the OSM bridge
+    base = deck.copy(); dist = net.distance(np.unique(np.r_[ua[deck], ub[deck]]), 60); deck |= np.minimum(dist[ua], dist[ub]) < .5; deck |= np.maximum(dist[ua], dist[ub]) < SEAT + 4
+    # and by another slice where the ground drops away below the seat: the wall of a cutting begins before the place where the map data start the bridge. Not into a junction
+    dend, _ = end_distance(net, deck); hang = h - du
+    for out, inn, o in ((ua, ub, -1), (ub, ua, 1)):
+        for s in np.nonzero(deck & (dend[out] < SEAT - 1) & (dend[inn] >= SEAT - 1) & (hang[inn] > 3) & (hang[out] < 1.5))[0].tolist():
+            if 0 <= (q := s + 2 * o) < ns and net.seid[q] == net.seid[s] and deck[s + o] and (out[q] >= net.nn or len(net.nodeedges[int(out[q])]) < 3): deck[q] = True
     hj = h[net.u[net.sa[P.j]]] * (1 - P.t) + h[net.u[net.sb[P.j]]] * P.t; drop = h[net.u[P.i]] - hj; below = (P.gap() < 9.5) & (drop > .1)
     steep = (P.gap() < 14) & (drop > .2 + .8 * allow(P.gap())) & (P.over < 1) & (np.abs(P.dot) > .6)
     for it in range(60):
         n0 = deck.sum()
         # junctions: a deck that touches a real junction carries the whole junction
-        for n in range(net.nn):
+        for n in np.unique(np.r_[ua[deck], ub[deck]]).tolist():
+            if n >= net.nn: break
             inc = nodeseg(n)
             if len(inc) < 3 or not any(deck[s] for s, _, _ in inc) or all(deck[s] for s, _, _ in inc) and it: continue
             wmax = max(net.w[net.edges[i].s0 + (0 if st else net.edges[i].n)] for _, i, st in inc)
@@ -61,9 +67,9 @@ def flag_decks(net, P, rel, forced, h):
         if low.any():
             deck |= low; near = np.zeros(net.nu, bool); near[ua[low & seat]] = near[ub[low & seat]] = True; deck |= near[ua] | near[ub]
         # no short islands of ground between two decks
-        for e in net.edges:
+        for e in (net.edges[i] for i in np.unique(net.seid[deck]).tolist()):
             s = e.s0 - e.eid; d = deck[s:s + e.n]
-            if d.all() or not d.any(): continue
+            if d.all(): continue
             k = 0
             while k < e.n:
                 if d[k]: k += 1; continue
@@ -75,20 +81,11 @@ def flag_decks(net, P, rel, forced, h):
     return deck
 
 
-def _dist(net, src, lim=1e9, mask=None):
-    """Driving distance from a set of unknowns (relaxation, short ranges only)."""
-    d = np.full(net.nu, 1e9); d[src] = 0; a, b, l = net.u[net.sa], net.u[net.sb], net.slen
-    if mask is not None: a, b, l = a[mask], b[mask], l[mask]
-    for _ in range(60):
-        o = d.copy(); np.minimum.at(d, a, o[b] + l); np.minimum.at(d, b, o[a] + l)
-        if np.abs(np.minimum(o, 200) - np.minimum(d, 200)).max() < 1e-6: break
-    return d
-
-
 def end_distance(net, deck):
+    """Metres along the deck to its nearest end, per unknown (1e9 off the decks and far from any end)."""
     ua, ub = net.u[net.sa], net.u[net.sb]; on = np.zeros(net.nu, bool); off = np.zeros(net.nu, bool)
     on[ua[deck]] = on[ub[deck]] = True; off[ua[~deck]] = off[ub[~deck]] = True; ends = np.nonzero(on & off)[0]
-    return _dist(net, ends, mask=deck), ends
+    return net.distance(ends, 480, deck), ends
 
 
 class Blend:
@@ -99,16 +96,20 @@ class Blend:
         s.wa, s.wb, s.ha, s.hb = net.w[a], net.w[b], h[net.u[a]], h[net.u[b]]
         s.tree = shapely.STRtree(shapely.linestrings(np.stack([net.x[a], net.x[b]], 1))); s.wmax = max(s.wa.max(), s.wb.max())
 
-    def __call__(s, pts, reach, beyond=1e9):
-        """-> height (nan if nothing near), lateral gap to the nearest road edge"""
+    def __call__(s, pts, reach, beyond=1e9, own=0, ahead=None):
+        """-> height (nan if nothing near), lateral gap to the nearest road edge. own: how much sooner a road beside the one the point lies on is left out; roads that cross flow into each other.
+        ahead (n, 2): how many times a metre counts before the start and beyond the end of every slice, after the first 4 m"""
         pts = np.asarray(pts, float); n = len(pts); H = np.full(n, np.nan); G = np.full(n, np.inf)
         pi, si = s.tree.query(shapely.points(pts), predicate="dwithin", distance=s.wmax + reach)
         r = pts[pi] - s.a[si]; raw = (r * s.v[si]).sum(1) / s.l2[si]; t = np.clip(raw, 0, 1); L = np.sqrt(s.l2[si])
         over = np.abs(raw - t) * L; d = np.hypot(*(r - s.v[si] * t[:, None]).T); w = s.wa[si] * (1 - t) + s.wb[si] * t
-        lat = np.sqrt(np.maximum(d * d - over * over, 0)); g = np.where(over > .01, np.hypot(np.maximum(lat - w, 0), over), d - w)     # corridor slices have flat ends
+        lat = np.sqrt(np.maximum(d * d - over * over, 0)); g = np.where(over > .01, np.hypot(np.maximum(lat - w, 0), over if ahead is None else over + (ahead[si, (raw > 1).astype(int)] - 1) * np.maximum(over - 4, 0)), d - w)     # corridor slices have flat ends
         k = (g < reach) & (over < beyond); pi, si, t, over, d, g = pi[k], si[k], t[k], over[k], d[k], g[k]
-        np.minimum.at(G, pi, g)
-        wt = np.exp(-np.minimum(over / .6, 60)) / (.15 * d + np.maximum(g, 0) + .25) ** 3 + 1e-30
+        np.minimum.at(G, pi, g); g = np.maximum(g, 0)
+        if own:
+            o = np.lexsort((s.v[si, 0], d, g, pi)); f = o[np.r_[True, np.diff(pi[o]) > 0][:len(o)]]; near = np.zeros(n, int); near[pi[f]] = si[f]; near = near[pi]
+            c = np.abs((s.v[si] * s.v[near]).sum(1)) / np.sqrt(s.l2[si] * s.l2[near]); g = g + own * np.clip((c - .7) / .2, 0, 1) * (g - np.maximum(G[pi], 0))
+        wt = np.exp(-np.minimum(over / .6, 60)) / (.15 * d + g + .25) ** 3 + 1e-30
         sw = np.bincount(pi, wt, n)
         hh = s.ha[si] * (1 - t) + s.hb[si] * t; m = sw > 0
         H[m] = np.bincount(pi, wt * hh, n)[m] / sw[m]; return H, G
@@ -116,6 +117,7 @@ class Blend:
 
 def sheets(net, deck, h, rel, P):
     """Group deck slices so that no sheet lies over itself. Returns sheet id per slice (-1 = ground)."""
+    if not deck.any(): return np.full(len(net.sa), -1), 0
     segs = np.nonzero(deck)[0]; idx = np.full(len(net.sa), -1); idx[segs] = np.arange(len(segs)); q = quads(net, segs, .4)
     tree = shapely.STRtree(q); i, j = tree.query(q, predicate="intersects"); k = i < j; i, j = i[k], j[k]
     si, sj = segs[i], segs[j]; mid = lambda s: (h[net.u[net.sa[s]]] + h[net.u[net.sb[s]]]) / 2

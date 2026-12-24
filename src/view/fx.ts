@@ -3,7 +3,7 @@ import { CAR, Surface, type CarState, type Frame } from '../contracts';
 import { damp, quatRotate, smoothstep, v3 } from '../core/math';
 import { PAL } from './palette';
 import { Flames } from './fxFlame';
-import { chunkPool, FXU, S, smokePool, sparkPool, Streaks } from './fxParticles';
+import { chunkPool, FXU, newOrigin, ORIGIN, S, smokePool, sparkPool, Streaks } from './fxParticles';
 import { SkidMarks } from './fxSkid';
 import { smokeAtlas } from './fxTextures';
 
@@ -35,15 +35,23 @@ export class Fx {
   private power = 0; private ignite = 0; private brake = 0; private streak = 0; private boostTint = 0;
   private readonly up = v3(); private readonly tmp = v3();
 
+  /** what is placed relative to ORIGIN */ private readonly near = new THREE.Group();
+
   constructor() {
-    this.group.add(this.skids.mesh, this.chunks.mesh, this.smoke.mesh, this.flames.group, this.sparks.mesh, this.streaks.mesh);
+    this.near.add(this.skids.mesh, this.chunks.mesh, this.smoke.mesh, this.sparks.mesh, this.streaks.mesh); this.group.add(this.near, this.flames.group);
+  }
+
+  private follow(x: number, z: number) {
+    const o = newOrigin(x, z); if (!o) return;
+    for (const p of [this.skids, this.chunks, this.smoke, this.sparks]) p.shift(o.x - ORIGIN.x, o.z - ORIGIN.z);
+    Object.assign(ORIGIN, o); this.near.position.set(o.x, 0, o.z);
   }
 
   update(frame: Frame, camera: THREE.Camera): void {
     // the sim clock, not wall time: smoke must slow down with hit-stop and slow motion, and freeze when paused
     const c = frame.car, dt = Math.min(Math.max(frame.time - this.clock, 0), 0.2); this.clock = frame.time;
     FXU.uTime.value += dt; FXU.uCamVel.value.set(c.vel.x, c.vel.y, c.vel.z);
-    quatRotate(c.quat, UP, this.up);
+    quatRotate(c.quat, UP, this.up); this.follow(c.pos.x, c.pos.z);
     for (const e of frame.events) switch (e.type) {
       case 'wallHit': 
         // scrape events come in pulses: remember where, and stream sparks between them

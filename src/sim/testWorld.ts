@@ -35,6 +35,8 @@ export class TestWorld implements WorldSim {
     const f = (v: number) => { const m = ((v + HALF) % BLOCK + BLOCK) % BLOCK; return Math.min(m, BLOCK - m); };
     return Math.min(f(x), f(z)) < W / 2;
   }
+  edgeDistance(x: number, z: number) { const b = this.bounds; return Math.min(x - b.minX, b.maxX - x, z - b.minZ, b.maxZ - z); }
+  loaded() { return true; }
   groundAt(x: number, z: number, _yRef: number, out: GroundHit) {
     const b = this.bounds; if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) return false;
     const e = 0.5, dz = (this.h(x, z + e) - this.h(x, z - e)) / (2 * e), l = Math.hypot(1, dz);

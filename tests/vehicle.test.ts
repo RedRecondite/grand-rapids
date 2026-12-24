@@ -5,7 +5,7 @@ import { Vehicle } from '../src/sim/vehicle';
 
 const DT = 1 / 120;
 class Flat implements WorldSim {
-  bounds = { minX: -1e5, maxX: 1e5, minZ: -1e5, maxZ: 1e5 }; graph = { nodes: [], edges: [] }; walls: Wall[] = [];
+  bounds = { minX: -1e5, maxX: 1e5, minZ: -1e5, maxZ: 1e5 }; graph = { nodes: [], edges: [] }; walls: Wall[] = []; edgeDistance() { return 1000; } loaded() { return true; }
   constructor(public h: (x: number, z: number) => number = () => 0) {}
   groundAt(x: number, z: number, yRef: number, o: GroundHit) { const y = this.h(x, z); o.y = y > yRef ? 0 : y; o.nx = 0; o.ny = 1; o.nz = 0; o.surface = Surface.Road; return true; }
   wallsNear(a: number, b: number, c: number, d: number, f: (w: Wall) => void) { for (const w of this.walls) if (Math.max(w.ax, w.bx) >= a && Math.min(w.ax, w.bx) <= c && Math.max(w.az, w.bz) >= b && Math.min(w.az, w.bz) <= d) f(w); }
@@ -75,6 +75,12 @@ describe('feel metrics', () => {
       const w = new Flat(); w.walls.push({ ax: -2000, az: -30, bx: 2000, bz: -30, y0: -5, y1: 20, kind: WallKind.Building });
       const r = rig(w, 70); r.car.teleport(0, 0, 0, -(Math.PI / 2 - deg / 57.3), 70); const sp = r.s.speed;
       let after = 0; r.run(12, {}, false, () => { if (!after && r.ev.some(e => e.type === 'wallHit' && !e.scrape)) after = 1; else if (after && after < 24) after++; if (after === 24) { after = 25; console.log(`${deg} deg: keeps ${(r.s.speed / sp * 100).toFixed(0)}%, nose off wall ${((r.s.yaw + Math.PI / 2) * 57.3).toFixed(0)} deg`); } expect(r.s.pos.z).toBeGreaterThan(-30); });
+    }
+  });
+  it('is whole again after a teleport, whatever has become no number', () => {
+    for (const f of ['x', 'y', 'z', 'vx', 'vy', 'vz', 'yaw', 'yawRate', 'rpm'] as const) {
+      const r = rig(new Flat(), 30), s = r.s; r.run(0.5, { throttle: 1, steer: 0.4 }); if (f.length === 1) s.pos[f as 'x'] = NaN; else if (f.length === 2) s.vel[f[1] as 'x'] = NaN; else s[f as 'yaw'] = NaN; r.run(0.05, { throttle: 1 });
+      r.car.teleport(0, 0, 0, 0, 0); r.run(1, { throttle: 1 }); const all = JSON.stringify(s); expect(all.includes('null'), `${f}: ${all}`).toBe(false); expect(s.speed).toBeGreaterThan(5);
     }
   });
 });

@@ -5,6 +5,16 @@
 import * as THREE from 'three';
 
 const STRIDE = 20;
+/** Metres after which the speed streaks repeat. */
+const WRAP = 34;
+
+/**
+ * Positions in the buffers are relative to this point, which follows the player in big steps: at the county line, 40 km from the
+ * middle of the map, a 32-bit float only resolves 4 mm and everything would shiver.
+ */
+export const ORIGIN = { x: 0, z: 0 };
+/** Where the origin should be for a player here, or null while the present one will do. In whole streak boxes, so that they do not jump. */
+export function newOrigin(x: number, z: number) { return Math.abs(x - ORIGIN.x) + Math.abs(z - ORIGIN.z) > 1500 ? { x: Math.round(x / WRAP) * WRAP, z: Math.round(z / WRAP) * WRAP } : null; }
 
 /** Shared by every FX material. Mutated in place once per frame. */
 export const FXU = {
@@ -66,7 +76,7 @@ export class Pool {
 
   spawn(): void {
     const d = this.data, o = this.head * STRIDE, birth = FXU.uTime.value - S.age;
-    d[o] = S.x; d[o + 1] = S.y; d[o + 2] = S.z; d[o + 3] = birth; d[o + 4] = S.vx; d[o + 5] = S.vy; d[o + 6] = S.vz; d[o + 7] = S.life;
+    d[o] = S.x - ORIGIN.x; d[o + 1] = S.y; d[o + 2] = S.z - ORIGIN.z; d[o + 3] = birth; d[o + 4] = S.vx; d[o + 5] = S.vy; d[o + 6] = S.vz; d[o + 7] = S.life;
     d[o + 8] = S.size0; d[o + 9] = S.size1; d[o + 10] = Math.random(); d[o + 11] = S.ground; d[o + 12] = S.r; d[o + 13] = S.g; d[o + 14] = S.b; d[o + 15] = S.a;
     d[o + 16] = S.gravity; d[o + 17] = S.drag; d[o + 18] = S.spin;
     this.head = (this.head + 1) % this.capacity; this.dirty = Math.min(this.capacity, this.dirty + 1);
@@ -87,6 +97,9 @@ export class Pool {
     }
     this.buf.needsUpdate = true;
   }
+
+  /** The origin moves by (dx,dz). */
+  shift(dx: number, dz: number): void { for (let o = 0; o < this.data.length; o += STRIDE) { this.data[o] -= dx; this.data[o + 2] -= dz; } this.dirty = this.capacity; }
 
   clear(): void { this.lastDeath = -1; }
 }
@@ -112,12 +125,12 @@ void main() {
   // world-space billboard, so we know each corner's height and can fade it into the road instead of slicing it
   vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]), up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
   vec3 wp = p + right * q.x + up * q.y; vH = (wp.y - iC.w) / max(.12, size * .35);
-  vec4 mv = viewMatrix * vec4(p, 1.);
+  vec4 mv = modelViewMatrix * vec4(p, 1.);
   float a = iD.w * smoothstep(0., .1, f) * pow(1. - f, 1.4) * smoothstep(1.8, 4.6, -mv.z) - .012;      // puffs at the lens and nearly dead ones cost the most and show the least
   if (a < .002) { ${DEAD} }
   vCol = vec4(iD.rgb, a);
   float v = floor(fract(iC.z * 7.31) * 4.); vUv = (position.xy * .485 + .5 + vec2(mod(v, 2.), floor(v / 2.))) * .5;
-  gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(wp, 1.);
 }`,
     fragmentShader: /* glsl */`
 uniform sampler2D uMap; varying vec2 vUv; varying vec4 vCol; varying float vH;
@@ -139,7 +152,7 @@ void main() {
   float t = uTime - iA.w, f = t / iB.w; if (t < 0. || f >= 1.) { ${DEAD} }
   vec3 vel; float rest; vec3 p = ballistic(t, vel, rest);
   vec3 tail = p - (mix(vel, vel - uCamVel, .45)) * .03;
-  vec4 a = viewMatrix * vec4(p, 1.), b = viewMatrix * vec4(tail, 1.); if (a.z > -.6 || b.z > -.6) { ${DEAD} }
+  vec4 a = modelViewMatrix * vec4(p, 1.), b = modelViewMatrix * vec4(tail, 1.); if (a.z > -.6 || b.z > -.6) { ${DEAD} }
   vec2 dir = b.xy / -b.z - a.xy / -a.z; float l = length(dir); dir = l > 1e-5 ? dir / l : vec2(1., 0.);
   float w = iC.x * (1. - f * .6) + .0011 * -a.z;                 // keep at least about a pixel wide far away
   vec4 mv = position.x < 0. ? a : b; mv.xy += (dir * position.x + vec2(-dir.y, dir.x) * position.y) * w;
@@ -175,7 +188,7 @@ void main() {
   float c = cos(an), n = sin(an); vec3 q = position * iC.x * (1. - smoothstep(.75, 1., f));
   vec3 r = q * c + cross(ax, q) * n + ax * dot(ax, q) * (1. - c), N = normal * c + cross(ax, normal) * n + ax * dot(ax, normal) * (1. - c);
   vCol = iD.rgb * (.42 + .3 * N.y + .55 * max(dot(N, normalize(vec3(.45, .7, .4))), 0.));
-  p.y += iC.x * .16; gl_Position = projectionMatrix * viewMatrix * vec4(p + r, 1.);
+  p.y += iC.x * .16; gl_Position = projectionMatrix * modelViewMatrix * vec4(p + r, 1.);
 }`,
     fragmentShader: `varying vec3 vCol; void main() { gl_FragColor = vec4(vCol, 1.); ${OUT} }`.replace(/; #/g, ';\n#').replace(/> }/, '>\n}'),
   }), 0);
@@ -194,7 +207,7 @@ export class Streaks {
       vertexShader: /* glsl */`
 attribute vec4 seed; uniform vec3 uVel, uCam, uFwd; uniform float uAmt; varying vec2 vQ; varying float vA;
 void main() {
-  vec3 box = vec3(34., 13., 34.), c = uCam + uFwd * 15. + vec3(0., 4.4, 0.);
+  vec3 box = vec3(${WRAP}., 13., ${WRAP}.), c = uCam + uFwd * 15. + vec3(0., 4.4, 0.);
   vec3 p = c + (fract(seed.xyz - c / box) - .5) * box;
   vec3 d = normalize(uVel), rel = p - uCam; float ahead = dot(rel, uFwd);
   float off = length(rel - uFwd * ahead);                        // distance from the line of sight
@@ -202,7 +215,7 @@ void main() {
   if (vA < .004) { ${DEAD} }
   vec3 side = normalize(cross(d, rel)); float len = length(uVel) * .024 * (.6 + seed.w);
   p += d * position.x * len + side * position.y * (.004 + .0021 * length(rel));
-  vQ = position.xy; gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.);
+  vQ = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.);
 }`,
       fragmentShader: /* glsl */`
 uniform vec3 uTint; varying vec2 vQ; varying float vA;
@@ -214,7 +227,7 @@ void main() { float e = (1. - vQ.y * vQ.y) * (1. - vQ.x * vQ.x); gl_FragColor = 
   }
   update(amount: number, boost: number, vx: number, vy: number, vz: number, camera: THREE.Camera): void {
     this.mesh.visible = amount > 0.01; if (!this.mesh.visible) return;
-    const u = this.u; u.uAmt.value = amount; u.uVel.value.set(vx, vy, vz); u.uCam.value.setFromMatrixPosition(camera.matrixWorld);
+    const u = this.u; u.uAmt.value = amount; u.uVel.value.set(vx, vy, vz); u.uCam.value.setFromMatrixPosition(camera.matrixWorld); u.uCam.value.x -= ORIGIN.x; u.uCam.value.z -= ORIGIN.z;
     camera.getWorldDirection(u.uFwd.value); u.uTint.value.setRGB(1 - 0.35 * boost, 1 - 0.08 * boost, 1);
   }
 }

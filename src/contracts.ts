@@ -44,20 +44,30 @@ export interface RoadEdge {
   name: string;                    // '' if unnamed
   speed: number;                   // traffic speed, m/s
   deck: boolean;                   // runs on a bridge deck
+  /** beyond the edge of the playable area: scenery only. Traffic may drive there; routes, respawns and races never use it */ outside?: boolean;
+  /** gravel or dirt */ unpaved?: boolean;
 }
 
 export interface RoadGraph { nodes: RoadNode[]; edges: RoadEdge[] }
 
 export interface NearestRoad { edge: number; dist: number; s: number; x: number; y: number; z: number; /** yaw facing a→b */ yaw: number }
 
-/** What the simulation needs to know about the world. */
+/**
+ * What the simulation needs to know about the world. The road graph is complete from the start; ground and walls are streamed in tiles
+ * around the player, so a query far away from the car may find nothing (see `loaded`).
+ */
 export interface WorldSim {
+  /** Box around the playable area. The area itself follows the county line: use edgeDistance. */
   readonly bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
+  /** Metres to the nearest edge of the playable area: positive inside, negative outside. Exact near the edge; far inside it may return any value above 500. */
+  edgeDistance(x: number, z: number): number;
+  /** Whether ground and walls are there for everything within `radius` of (x,z). */
+  loaded(x: number, z: number, radius: number): boolean;
   readonly graph: RoadGraph;
   /**
    * Highest drivable surface at (x,z) whose height is <= yRef. Callers pass yRef = own height + step-up
    * allowance (about 1.2 m) so that a car under a bridge finds the street and a car on it finds the deck.
-   * Writes into `out`. Returns false only outside the map.
+   * Writes into `out`. Returns false only outside the map or where it is not loaded.
    */
   groundAt(x: number, z: number, yRef: number, out: GroundHit): boolean;
   /** Calls `visit` for every wall whose segment may pass within the AABB. May report a wall more than once. */
@@ -67,6 +77,8 @@ export interface WorldSim {
 }
 
 export interface Landmark { name: string; x: number; y: number; z: number; h: number }
+/** A named town, suburb or township, for the map and the HUD. */
+export interface Place { name: string; kind: 'city' | 'village' | 'township' | 'suburb' | 'hamlet'; x: number; z: number }
 
 // ───────────────────────────── Input ─────────────────────────────
 
@@ -213,6 +225,7 @@ export interface RaceState {
   /** next suggested turn, for the Burnout-style street sign prompt */
   nextTurn: { street: string; dir: 'left' | 'right' | 'straight'; distance: number } | null;
   medal: Medal;
+  /** in the phase 'free': the place picked on the map, which `route`, `nextTurn` and the distances then lead to */ dest?: { x: number; y: number; z: number; label: string } | null;
 }
 
 // ───────────────────────────── Frame ─────────────────────────────
@@ -229,5 +242,6 @@ export interface Frame {
   race: RaceState;
   events: readonly GameEvent[];
   street: string;           // name of the street the player is on, '' if none
+  place?: string;           // town or township around the player, '' if none
   paused: boolean;
 }

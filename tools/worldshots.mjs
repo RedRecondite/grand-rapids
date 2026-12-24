@@ -1,17 +1,15 @@
 /**
- * Screenshots of the world from given places.
- *   node tools/worldshots.mjs <viewer url> <out dir> <shots.json>
+ * Screenshots of the world from given places, without the game around it.
+ *   node tools/worldshots.mjs <viewer url, or - to start a dev server here> <out dir> <shots.json>
  * shots.json: [{ name, at: [x, metres above ground, z], yaw, pitch?, yRef?, fov? }]  (degrees; yaw 0 = north, 90 = west)
  */
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-const { chromium } = createRequire('/')('playwright');
+import { mkdirSync, readFileSync } from 'node:fs'; import { launch, listen } from './browser.mjs';
 
-const [url, out, file] = process.argv.slice(2), shots = JSON.parse(readFileSync(file, 'utf8')), rad = Math.PI / 180;
-const browser = await chromium.launch(), page = await browser.newPage({ viewport: { width: 960, height: 540 } });
-page.on('console', m => { if (m.type() !== 'debug') console.log(`[${m.type()}]`, m.text().slice(0, 1500)); });
-page.on('pageerror', e => console.log('[pageerror]', e.message));
-await page.goto(url + (url.includes('?') ? '&' : '?') + 'still');
+const [url, out, file] = process.argv.slice(2), shots = JSON.parse(readFileSync(file, 'utf8')), rad = Math.PI / 180; mkdirSync(out, { recursive: true });
+let vite, view = url;
+if (url === '-') { const { createServer } = await import('vite'); vite = await createServer({ server: { host: '127.0.0.1', port: 5190, watch: null, hmr: false }, logLevel: 'error' }); await vite.listen(); view = `http://127.0.0.1:${vite.config.server.port}/tools/worldview.html`; }
+const { browser, gpu } = await launch(), page = await browser.newPage({ viewport: { width: 960, height: 540 } }), seen = listen(page); console.log(gpu);
+await page.goto(view + (view.includes('?') ? '&' : '?') + 'still');
 await page.waitForFunction('window.ready', null, { timeout: 120000 });
 console.log('load ms', Math.round(await page.evaluate('loadMs')));
 for (const s of shots) {
@@ -19,4 +17,4 @@ for (const s of shots) {
   await page.screenshot({ path: `${out}/${s.name}.png` });
   console.log(s.name, JSON.stringify(r));
 }
-await browser.close();
+await browser.close(); await vite?.close(); process.exit(seen.errors ? 1 : 0);

@@ -11,7 +11,7 @@ export function main(args: string[]) {
 const [spd = '60', part = '0/1'] = args; const [pi, pn] = part.split('/').map(Number);
 const sim = loadSim(); const g = sim.graph;
 const dirAt = (e: RoadEdge, fwd: boolean, end: boolean) => { const p = e.pts, n = p.length / 3, i = fwd === end ? n - 1 : 0, j = fwd === end ? Math.max(0, n - 3) : Math.min(n - 1, 2); const dx = p[i * 3] - p[j * 3], dz = p[i * 3 + 2] - p[j * 3 + 2]; return end ? Math.atan2(-dx, -dz) : Math.atan2(dx, dz); };
-const B = sim.bounds, nearEdge = (n: number) => { const p = g.nodes[n]; return p.x < B.minX + 90 || p.x > B.maxX - 90 || p.z < B.minZ + 90 || p.z > B.maxZ - 90; };
+const nearEdge = (n: number) => { const p = g.nodes[n]; return sim.edgeDistance(p.x, p.z) < 90 || !sim.loaded(p.x, p.z, 0); };
 const next = (ei: number, fwd: boolean): [number, boolean] | null => {
   const e = g.edges[ei], node = fwd ? e.b : e.a, h = dirAt(e, fwd, true); let best: [number, boolean] | null = null, bs = 0.6;
   for (const k of g.nodes[node].edges) { if (k === ei) continue; const q = g.edges[k], f = q.a === node; if (q.oneway && !f) continue; const d = Math.abs(wrapAngle(dirAt(q, f, false) - h)) + (q.cls === e.cls ? 0 : 0.25); if (d < bs) { bs = d; best = [k, f]; } }

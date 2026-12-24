@@ -1,11 +1,13 @@
 /** Full-screen menus: loading, title, pause, finish. Buttons sit in rows; gamepad, keyboard and pointer share one selection. */
 import './ui.css';
-import type { RaceState, UiInput } from '../contracts';
+import type { RaceDef, RaceState, UiInput } from '../contracts';
 import { PRESETS, T, defaultTuning, type TuningKey } from '../sim/tuning';
+import type { Spawn } from './fullMap';
+import { credit } from './credit';
 import { MEDAL, clock, el } from './hud';
 import { notice, status } from './status';
 
-export interface ScreenCallbacks { onResume(): void; onStartRace(): void; onCancelRace(): void; onReset(): void; onPreset(id: string): void }
+export interface ScreenCallbacks { onResume(): void; /** without an id: the current one again */ onStartRace(id?: string): void; onSpawn(id: string): void; onMap(): void; onCancelRace(): void; onReset(): void; onPreset(id: string): void }
 type Kind = 'loading' | 'title' | 'pause' | 'finish';
 
 const PAD: [string, string][] = [
@@ -41,6 +43,8 @@ export class Screens {
   private openedAt = 0; private pressedAt = 0;
   /** Best guess when showPause() is called without the race. */
   private racing = false;
+  /** Something to know about this copy of the game, shown on the title screen, and a button that may put it right. */ about = ''; remedy: { label: string; act(): void } | null = null;
+  /** What there is to choose from. */ races: readonly RaceDef[] = []; spawns: readonly Spawn[] = [];
 
   constructor(private root: HTMLElement, private cb: ScreenCallbacks) {
     root.classList.add('gr-ui');
@@ -60,7 +64,9 @@ export class Screens {
   showTitle() {
     const b = this.begin('title'), left = el('div', 'lead', b); this.blades(left);
     const menu = el('nav', 'menu', left);
-    this.rows = [[this.button(menu, 'Start driving', () => this.leave(this.cb.onResume), 'primary')], [this.button(menu, 'Race the clock', () => this.race())]]; this.hints(left);
+    this.rows = [[this.button(menu, 'Start driving', () => this.leave(this.cb.onResume), 'primary')]]; this.places(menu, 'Or start from', this.spawns.slice(1)); this.goals(menu); this.map(menu); this.mend(menu); this.hints(left);
+    if (this.about && !this.remedy) el('p', 'about', left, this.about);
+    credit(this.layer);
     const right = el('div', 'panel', b); el('h2', '', right, 'Controls'); controls(right);
     this.select(0, 0);
   }
@@ -69,8 +75,9 @@ export class Screens {
     const on = race ? race.phase === 'countdown' || race.phase === 'racing' : this.racing;
     const b = this.begin('pause'), left = el('div', 'lead', b); el('h1', '', left, 'Paused');
     const menu = el('nav', 'menu', left);
-    this.rows = [[this.button(menu, 'Resume', () => this.leave(this.cb.onResume), 'primary')], [this.button(menu, on ? 'Restart race' : 'Start race', () => this.race())]];
-    if (on) this.rows.push([this.button(menu, 'Quit race', () => this.quit())]);
+    this.rows = [[this.button(menu, 'Resume', () => this.leave(this.cb.onResume), 'primary')]];
+    if (on) this.rows.push([this.button(menu, 'Restart race', () => this.race())], [this.button(menu, 'Quit race', () => this.quit())]); else { this.places(menu, 'Go to', this.spawns); this.goals(menu); }
+    this.map(menu); if (!on) this.mend(menu);
     this.rows.push([this.button(menu, 'Reset car', () => this.leave(this.cb.onReset))]);
     const tuning = status.tuning; if (tuning) this.rows.push([this.button(menu, tuning.open ? 'Close tuning panel' : 'Tuning panel', () => this.leave(() => { this.cb.onResume(); tuning.toggle(); }))]);
     this.hints(left);
@@ -112,7 +119,20 @@ export class Screens {
     else if (this.kind === 'finish' && (ui.start || ui.cancel)) this.quit();
   }
 
-  private race() { this.racing = true; this.leave(this.cb.onStartRace); }
+  private race(id?: string) { this.racing = true; this.leave(() => this.cb.onStartRace(id)); }
+  private map(menu: HTMLElement) { this.rows.push([this.button(menu, 'Map', () => this.leave(this.cb.onMap))]); }
+  /** What is wrong with the map, next to the button that sees to it. */
+  private mend(menu: HTMLElement) {
+    const r = this.remedy; if (!r) return;
+    const box = el('div', 'mend', menu); this.rows.push([this.button(box, r.label, () => r.act())]); el('p', 'about', box, this.about);
+  }
+  /** A row of choices under a small heading. */
+  private choices(menu: HTMLElement, title: string, items: [string, () => void][]) {
+    if (!items.length) return;
+    const box = el('div', 'choice', menu); el('span', '', box, title); this.rows.push(items.map(([label, act]) => this.button(box, label, act)));
+  }
+  private places(menu: HTMLElement, title: string, spawns: readonly Spawn[]) { this.choices(menu, title, spawns.map(s => [s.name, () => this.leave(() => this.cb.onSpawn(s.id))])); }
+  private goals(menu: HTMLElement) { this.choices(menu, 'Race the clock to', this.races.map(r => [r.finish.label, () => this.race(r.id)])); }
   private quit() { this.racing = false; this.leave(this.cb.onCancelRace); }
   private leave(cb: () => void) { this.hide(); cb.call(this.cb); }
 

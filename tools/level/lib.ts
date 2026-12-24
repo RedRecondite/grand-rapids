@@ -2,21 +2,17 @@
  * Checks for hand-placed stunts on the real map: is the run-up clear, where does the car come down, does a gate
  * really fill an opening. Used by tests/layout.test.ts and the other tools here.
  */
-import { readFileSync } from 'node:fs';
-import { gunzipSync } from 'node:zlib';
 import { CAR, Surface, WallKind, type BillboardDef, type GameEvent, type GateDef, type GroundHit, type RampDef, type Wall, type WorldSim } from '../../src/contracts';
 import { clamp, wrapAngle } from '../../src/core/math';
 import { rampSlope, StuntWorld } from '../../src/sim/stunts';
 import { T } from '../../src/sim/tuning';
 import { Vehicle } from '../../src/sim/vehicle';
-import { parseMap } from '../../src/world/mapFile';
-import { MapWorldSim } from '../../src/world/worldSim';
+import type { CountySim } from '../../src/world/countySim';
+import { loadCity, PACK_FILE } from '../../src/world/nodeWorld';
 
-export const MAP_FILE = new URL('../../assets/map.bin.gz', import.meta.url);
-export function loadSim(file: string | URL = MAP_FILE): MapWorldSim {
-  const b = gunzipSync(readFileSync(file));
-  return new MapWorldSim(parseMap(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer));
-}
+/** Downtown and the detailed neighbourhood, as built into the page. */
+export const MAP_FILE = PACK_FILE;
+export const loadSim = (): CountySim => loadCity();
 export const newHit = (): GroundHit => ({ y: 0, nx: 0, ny: 1, nz: 0, surface: Surface.Road });
 export const fwd = (yaw: number) => ({ fx: -Math.sin(yaw), fz: -Math.cos(yaw) });
 /** Half width of the lane a car needs, with a little air either side. */
@@ -39,15 +35,10 @@ export function wallOn(w: WorldSim, ax: number, az: number, bx: number, bz: numb
   });
   return found;
 }
-/** Inside a building: count crossings of a ray with building walls. Bridge abutments share the kind but are rare. */
-export function inBuilding(w: MapWorldSim, x: number, z: number): boolean {
-  const I = w.map.bldInfo, P = w.map.bldXZ;
-  for (let b = 0; b < I.length; b += 6) {
-    const s = I[b], n = I[b + 1]; if (Math.abs(P[s * 2] - x) > 400 || Math.abs(P[s * 2 + 1] - z) > 400) continue;
-    let inside = false;
-    for (let i = 0, j = n - 1; i < n; j = i++) { const ax = P[(s + i) * 2], az = P[(s + i) * 2 + 1], bx = P[(s + j) * 2], bz = P[(s + j) * 2 + 1]; if (az > z !== bz > z && x < (bx - ax) * (z - az) / (bz - az) + ax) inside = !inside; }
-    if (inside) return true;
-  }
+/** Inside the footprint of a building, at any height. */
+export function inBuilding(w: CountySim, x: number, z: number): boolean {
+  const { size } = w.world.lattice, o = w.world.overhang;
+  for (const t of w.loadedTiles()) { const u = x - t.x, v = z - t.z; if (u > -o && v > -o && u < size + o && v < size + o && t.roofAt(u, v, Infinity) > -Infinity) return true; }
   return false;
 }
 
@@ -114,7 +105,7 @@ export function passesOver(w: WorldSim, f: Flight): string[] {
 
 export interface Placement { footError: number; tilt: number; bump: number; surface: Surface; wall: boolean; freeLeft: number; freeRight: number; traffic: number; props: number; /** stands in the middle of a street crossing */ junction: boolean }
 /** How the ramp body itself sits: level ground, nothing inside it, and room to drive past. `w` = map without ramps. */
-export function sit(w: MapWorldSim, r: RampDef): Placement {
+export function sit(w: CountySim, r: RampDef): Placement {
   const { fx, fz } = fwd(r.yaw), rx = -fz, rz = fx, h = newHit(), hw = r.width / 2;
   w.groundAt(r.x, r.z, r.y + 1.5, h); const footError = h.y - r.y, surface = h.surface;
   let tilt = 0, bump = 0, wall = false, prev = h.y;
@@ -133,10 +124,14 @@ export function sit(w: MapWorldSim, r: RampDef): Placement {
     return free;
   };
   let props = 0;
-  for (const P of [w.map.trees, w.map.lamps, w.map.signals]) for (let i = 0; i < P.length; i += 4) {
-    const dx = P[i] - r.x, dz = P[i + 2] - r.z; if (Math.abs(dx) > 260 || Math.abs(dz) > 260) continue;
-    const s = dx * fx + dz * fz, u = Math.abs(dx * rx + dz * rz);
+  const inTheWay = (x: number, z: number) => {
+    const dx = x - r.x, dz = z - r.z, s = dx * fx + dz * fz, u = Math.abs(dx * rx + dz * rz);
     if ((s > -120 && s < 0 && u < 1.4) || (s >= 0 && s < r.length + 1 && u < hw + 0.3) || (s > r.length && s < r.length + 25 && u < 1.4)) props++;
+  };
+  for (const { tile: t } of w.loadedTiles()) {
+    if (r.x < t.x - 260 || r.z < t.z - 260 || r.x > t.x + 1700 || r.z > t.z + 1700) continue;
+    for (let i = 0; i < t.treeXZ.length; i += 2) inTheWay(t.treeXZ[i] + t.x, t.treeXZ[i + 1] + t.z);
+    for (const P of [t.lamps, t.signals]) for (let i = 0; i < P.length; i += 4) inTheWay(P[i] + t.x, P[i + 2] + t.z);
   }
   const junction = w.graph.nodes.some(n => {
     const dx = n.x - r.x, dz = n.z - r.z, s = dx * fx + dz * fz, u = Math.abs(dx * rx + dz * rz);
@@ -145,7 +140,7 @@ export function sit(w: MapWorldSim, r: RampDef): Placement {
   return { footError, tilt, bump, surface, wall, freeLeft: room(-1), freeRight: room(1), traffic: trafficOverlap(w, r), props, junction };
 }
 /** Metres by which passing traffic (which ignores ramps) would cut into the ramp. 0 = none. */
-export function trafficOverlap(w: MapWorldSim, r: RampDef): number {
+export function trafficOverlap(w: CountySim, r: RampDef): number {
   const { fx, fz } = fwd(r.yaw), rx = -fz, rz = fx; let worst = 0;
   const near = w.nearestRoad(r.x + fx * r.length / 2, r.y, r.z + fz * r.length / 2, 14, e => e.cls !== 'service');
   if (!near || Math.abs(near.y - r.y) > 4) return 0;

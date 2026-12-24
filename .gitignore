@@ -4,3 +4,5 @@ tools/map/raw/
 tools/map/out/
 *.pyc
 __pycache__/
+# the county tiles, 160 MB: npm run map:build makes them
+public/map/
